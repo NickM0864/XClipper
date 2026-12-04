@@ -205,7 +205,8 @@ def build_payload(m: dict, link_res: dict, repos: dict, papers: dict, media_res:
         "media": out_media,
         "nestedPosts": tweets,
         "provenance": {"captureEngine": m.get("captureEngine") or "xclipper-incremental", "captureVersion": f"schema {m['captureSchema']}",
-                       "enrichVersion": ENRICH_TOOL_VERSION, "errors": errors},
+                       "enrichVersion": ENRICH_TOOL_VERSION, "errors": errors,
+                       "sourceEventAtRaw": m.get("sourceEventAtRaw", [])},
     }
 
 

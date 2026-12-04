@@ -5,6 +5,7 @@ import glob
 import json
 import os
 import re
+from datetime import datetime
 from urllib.parse import parse_qs, urlparse, urlunparse, urlencode
 
 SOURCE_NAMES = {"bookmarks": "bookmark", "likes": "like"}
@@ -23,6 +24,46 @@ STATUS_RE = re.compile(r"/status/(\d+)")
 
 
 # ---------------------------------------------------------------- loading / merging
+EVENT_WINDOW_SECONDS = 600
+BATCH_FRACTION = 0.8
+BATCH_MIN_VALUES = 5
+
+
+def _ts(v):
+    try:
+        return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def batch_artifact(values) -> bool:
+    """True when >=80% of the non-null values lie inside one 10-minute span (not a real event time)."""
+    ts = sorted(t for t in (_ts(v) for v in values) if t is not None)
+    if len(ts) < BATCH_MIN_VALUES:
+        return False
+    best, j = 0, 0
+    for i in range(len(ts)):
+        while ts[i] - ts[j] > EVENT_WINDOW_SECONDS:
+            j += 1
+        best = max(best, i - j + 1)
+    return best / len(ts) >= BATCH_FRACTION
+
+
+def event_time_verdict(rec: dict):
+    """(accepted_value|None, reason|None) for one capture record's sourceEventAt."""
+    v = rec.get("sourceEventAt")
+    if not v:
+        return None, None
+    if rec.get("_eventBatchArtifact"):
+        return None, "batch_artifact: >=80% of this file's sourceEventAt values fall within 10 minutes"
+    t, o = _ts(v), _ts(rec.get("observedAt"))
+    if t is None:
+        return None, "unparseable"
+    if o is not None and abs(t - o) <= EVENT_WINDOW_SECONDS:
+        return None, "within_10_minutes_of_observedAt"
+    return v, None
+
+
 def load_captures(dirpath: str) -> list[dict]:
     """Return capture records (with `_file`) from every *.json except manifest.json."""
     out = []
@@ -33,8 +74,10 @@ def load_captures(dirpath: str) -> list[dict]:
             data = json.load(fh)
         if not isinstance(data, dict) or data.get("generator") != "xclipper-incremental":
             continue
+        artifact = batch_artifact(r.get("sourceEventAt") for r in data.get("records", []))
         for rec in data.get("records", []):
             rec = dict(rec)
+            rec["_eventBatchArtifact"] = artifact
             rec["_file"] = os.path.basename(path)
             rec["_schema"] = data.get("schema")
             out.append(rec)
@@ -64,7 +107,11 @@ def merge_records(captures: list[dict]) -> dict[str, dict]:
         doc_rec = tc_rec or latest
         eng = [r for r in recs if _capture_field(r, "captureEngine")]
         sources = sorted({SOURCE_NAMES.get(r["source"], r["source"]) for r in recs})
-        evs = [r["sourceEventAt"] for r in recs if r.get("sourceEventAt")]
+        verdicts = [(r, *event_time_verdict(r)) for r in recs]
+        evs = [v for _, v, _ in verdicts if v]
+        raw = [{"value": r["sourceEventAt"], "observedAt": r.get("observedAt"), "file": r["_file"],
+                "accepted": reason is None, "reason": reason or "kept"}
+               for r, v, reason in verdicts if r.get("sourceEventAt")]
         merged[tid] = {
             "tweetId": tid,
             "document": doc_rec["document"],
@@ -75,6 +122,7 @@ def merge_records(captures: list[dict]) -> dict[str, dict]:
             "firstObservedAt": min(r["observedAt"] for r in recs if r.get("observedAt")) if any(
                 r.get("observedAt") for r in recs) else None,
             "sourceEventAt": min(evs) if evs else None,
+            "sourceEventAtRaw": raw,
             "observations": [{"source": SOURCE_NAMES.get(r["source"], r["source"]),
                               "observedAt": r.get("observedAt"), "file": r["_file"]} for r in recs],
             "captureSchema": latest.get("_schema"),

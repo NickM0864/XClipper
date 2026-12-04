@@ -104,6 +104,43 @@ class ReportMetric(unittest.TestCase):
         self.assertEqual(rep["githubRepoLinks"], {"total": 2, "withReadme": 1})
 
 
+class EventTime(unittest.TestCase):
+    D = os.path.join(os.path.dirname(__file__), "fixtures_events")
+
+    def test_real_like_batch_pattern_is_discarded(self):
+        # real capture where sourceEventAt ~= fetch time for every record, whatever postedAt is
+        caps = extract.load_captures(self.D)
+        self.assertEqual(len(caps), 8)
+        merged = extract.merge_records(caps)
+        for m in merged.values():
+            self.assertIsNone(m["sourceEventAt"])
+            self.assertEqual(len(m["sourceEventAtRaw"]), 1)
+            self.assertFalse(m["sourceEventAtRaw"][0]["accepted"])
+            self.assertIn("batch_artifact", m["sourceEventAtRaw"][0]["reason"])
+
+    def test_within_10_min_of_observed_discarded_but_real_one_kept(self):
+        base = {"source": "bookmarks", "_file": "f", "_eventBatchArtifact": False,
+                "observedAt": "2026-12-04T20:27:00.000Z"}
+        self.assertEqual(extract.event_time_verdict(dict(base, sourceEventAt="2026-12-04T20:20:00.000Z"))[0], None)
+        self.assertEqual(extract.event_time_verdict(dict(base, sourceEventAt="2026-12-01T09:00:00.000Z"))[0],
+                         "2026-12-01T09:00:00.000Z")
+        self.assertIsNone(extract.event_time_verdict(dict(base, sourceEventAt=None))[0])
+
+    def test_batch_detection_needs_clustering(self):
+        spread = [f"2026-12-0{d}T10:00:00.000Z" for d in range(1, 7)]
+        self.assertFalse(extract.batch_artifact(spread))
+        clustered = ["2026-12-04T20:27:00.000Z"] * 9 + ["2026-11-01T00:00:00.000Z"]
+        self.assertTrue(extract.batch_artifact(clustered))
+        self.assertFalse(extract.batch_artifact(["2026-12-04T20:27:00.000Z"]))  # too few to call a batch
+
+    def test_payload_carries_raw_under_provenance(self):
+        m = extract.merge_records(extract.load_captures(self.D))
+        m = next(iter(m.values()))
+        p = pipeline.build_payload(m, {}, {}, {}, {}, [], [], [], m["document"])
+        self.assertIsNone(p["interest"]["sourceEventAt"])
+        self.assertEqual(p["provenance"]["sourceEventAtRaw"][0]["accepted"], False)
+
+
 class Merge(unittest.TestCase):
     def test_duplicate_tweet_ids_merge_sources(self):
         caps = captures()
