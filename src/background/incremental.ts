@@ -6,13 +6,19 @@
 // after Chrome reports that file `complete`; an interrupted file leaves its posts
 // unobserved so the next tick collects them again.
 //
+// Two additions sit beside the walk (docs/INCREMENTAL.md): a small per-tick trickle
+// that re-fetches TweetDetail for captured bookmarks so self-threads are complete,
+// and a resumable one-time backfill of the whole bookmark feed and a likes window.
+//
 // Chrome's own alarm wakes the MV3 service worker, so this works while Chrome is
 // running and the machine is awake. Nothing here talks to a server other than X.
 
-import { graphqlBatchProgress, runGraphqlBatchExport, type ObservedPost } from './graphql-batch';
+import { completeThreads, graphqlBatchProgress, runGraphqlBatchExport, type ObservedPost } from './graphql-batch';
+import { eventTimeFromSortIndex } from '../graphql/timeline';
 import { startFileDownload } from './batch-sink';
 import { hasAccess } from './x-session';
 import { sanitizeFilePath } from './security';
+import type { Document } from '../ast/types';
 
 export type IncrementalSource = 'likes' | 'bookmarks';
 export const INCREMENTAL_SOURCES: readonly IncrementalSource[] = ['likes', 'bookmarks'];
@@ -37,10 +43,31 @@ const PENDING_KEY = 'xclipper_incremental_pending';
 const LAST_KEY = 'xclipper_incremental_last';
 const GAP_KEY = 'xclipper_incremental_gap';
 const LOCK_KEY = 'xclipper_incremental_lock';
+const THREADQ_KEY = 'xclipper_incremental_threadq';
+const THREADS_LAST_KEY = 'xclipper_incremental_threads_last';
+const BACKFILL_KEY = 'xclipper_incremental_backfill';
+
+// Bookmarks whose self-thread is re-fetched per tick. Each is one TweetDetail call
+// (plus an article's embeds), paced; X's per-account budget is ~150 calls.
+export const DEFAULT_THREADS_PER_TICK = 10;
+export const MAX_THREADS_PER_TICK = 50;
+// Backfill reads the feed in segments of this many pages (about 20 posts a page),
+// one file per segment, so no file grows without bound and a stop loses little.
+export const BACKFILL_SEGMENT_PAGES = 10;
+export const BACKFILL_BOOKMARK_MAX_PAGES = 500;
+export const BACKFILL_LIKES_MAX_PAGES = 50;
+const DONE_CAP = 5000;
+const BACKFILL_SEGMENT_PAUSE_MS = 3000;
+
+export const CAPTURE_ENGINE_FAST = 'auto-fast';
+export const CAPTURE_ENGINE_FULL_DETAIL = 'auto-full-detail';
+export const CAPTURE_ENGINE_BACKFILL = 'auto-fast-backfill';
 
 export interface IncrementalSettings {
   enabled: boolean;
   intervalMinutes: number;
+  // 0 turns the thread trickle off.
+  threadsPerTick: number;
 }
 
 export type RunStatus =
@@ -70,6 +97,9 @@ export interface SourceRun {
   windowFull?: boolean;
   // The source has posts older than its last window that no tick has observed.
   gap?: boolean;
+  // Backfill segments: where the next segment starts, and whether the feed ran out.
+  frontier?: string | null;
+  feedEnded?: boolean;
   error?: string;
 }
 
@@ -78,7 +108,56 @@ interface PendingWrite {
   downloadId: number;
   file: string;
   ids: string[];
+  // A thread-completion file: on completion its ids leave the thread queue.
+  completesThreads?: boolean;
 }
+
+export type ThreadComplete = true | false | 'unknown';
+
+// One bookmark waiting for its thread to be re-fetched. firstObservedAt and
+// sourceEventAt carry over from the first observation (null when it predates this).
+interface ThreadQueueEntry {
+  id: string;
+  firstObservedAt: string | null;
+  sourceEventAt: string | null;
+}
+interface ThreadQueue {
+  entries: ThreadQueueEntry[];
+  done: string[];
+  // Bookmarks observed before the queue existed were queued once.
+  seeded: boolean;
+}
+
+export interface ThreadRun {
+  startedAt: string;
+  status: RunStatus;
+  attempted: number;
+  completed: number;
+  gone: number;
+  remaining: number;
+  file?: string;
+  error?: string;
+}
+
+// A post handed to the file builder: the walk's ObservedPost plus what a
+// re-observation carries over from the first one.
+export interface ObservationPost extends ObservedPost {
+  firstObservedAt?: string | null;
+  sourceEventAt?: string | null;
+  threadComplete?: ThreadComplete;
+}
+
+export interface BackfillState {
+  // Cursor of the next page to read (null = the top of the feed).
+  cursor: string | null;
+  pages: number;
+  maxPages: number;
+  exported: number;
+  done: boolean;
+  startedAt: string;
+  updatedAt: string;
+}
+type BackfillMap = Partial<Record<IncrementalSource, BackfillState>>;
 
 type SeenMap = Partial<Record<IncrementalSource, string[]>>;
 
@@ -96,11 +175,29 @@ export function observationFileName(source: IncrementalSource, observedAt: Date,
   return `${OUTPUT_FOLDER}/${source}-${stamp}-${suffix}.json`;
 }
 
+// A post is known complete only if the capture went through TweetDetail already:
+// a thread or an article. A lone tweet from a feed page may be the head of a
+// self-thread that Auto Fast did not expand, so its state is 'unknown'.
+export function deriveThreadComplete(doc: Document): ThreadComplete {
+  return doc.metadata.type === 'tweet' ? 'unknown' : true;
+}
+
 // One file per tick and source. Each record keeps the upstream Document as-is (the
 // AST the existing renderers consume), plus the fields a consumer needs to tell
-// sources and times apart. sourceEventAt is null: the feed response carries no
-// like or bookmark timestamp, and we do not invent one.
-export function buildObservationFile(source: IncrementalSource, observedAt: string, posts: ObservedPost[]): string {
+// sources and times apart. Schema stays 1: every field below was added, none changed.
+//   firstObservedAt  when this extension first saw the post for this source
+//   sourceEventAt    when the user liked/bookmarked it, only if the feed's sortIndex
+//                    decodes to a plausible time (eventTimeFromSortIndex); else null
+//   threadComplete   true | false | 'unknown' (see deriveThreadComplete)
+//   captureEngine    which path produced the document
+// A later file may re-observe a tweetId with a completed thread; consumers take the
+// record with threadComplete:true, else the earliest.
+export function buildObservationFile(
+  source: IncrementalSource,
+  observedAt: string,
+  posts: ObservationPost[],
+  captureEngine: string = CAPTURE_ENGINE_FAST
+): string {
   return JSON.stringify(
     {
       generator: 'xclipper-incremental',
@@ -108,14 +205,22 @@ export function buildObservationFile(source: IncrementalSource, observedAt: stri
       source,
       observedAt,
       count: posts.length,
-      records: posts.map((p) => ({
-        source,
-        tweetId: p.doc.metadata.tweetId,
-        observedAt,
-        postedAt: p.doc.metadata.date,
-        sourceEventAt: null,
-        document: p.doc,
-      })),
+      records: posts.map((p) => {
+        const postedAt = p.doc.metadata.date;
+        const sourceEventAt =
+          p.sourceEventAt !== undefined ? p.sourceEventAt : eventTimeFromSortIndex(p.sortIndex, postedAt, observedAt);
+        return {
+          source,
+          tweetId: p.doc.metadata.tweetId,
+          observedAt,
+          firstObservedAt: p.firstObservedAt ?? observedAt,
+          postedAt,
+          sourceEventAt,
+          threadComplete: p.threadComplete ?? deriveThreadComplete(p.doc),
+          captureEngine,
+          document: p.doc,
+        };
+      }),
     },
     null,
     2
@@ -131,10 +236,52 @@ export function classifyFeedError(err: unknown): RunStatus {
   return 'error';
 }
 
+export function clampThreads(raw: unknown): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : DEFAULT_THREADS_PER_TICK;
+  return Math.min(MAX_THREADS_PER_TICK, Math.max(0, n));
+}
+
 export function mergeSeen(seen: string[], ids: string[]): string[] {
   const set = new Set(seen);
   for (const id of ids) set.add(id);
   return [...set];
+}
+
+// ─── Thread queue (pure) ────────────────────────────────────────────
+
+export function emptyThreadQueue(): ThreadQueue {
+  return { entries: [], done: [], seeded: false };
+}
+
+// Queue posts whose thread is not known complete. Never re-queues a post that is
+// already queued or was completed (or found gone) before.
+export function enqueueThreads(
+  q: ThreadQueue,
+  items: { id: string; firstObservedAt: string | null; sourceEventAt: string | null }[]
+): ThreadQueue {
+  const known = new Set([...q.entries.map((e) => e.id), ...q.done]);
+  const entries = [...q.entries];
+  for (const it of items) {
+    if (known.has(it.id)) continue;
+    known.add(it.id);
+    entries.push({ id: it.id, firstObservedAt: it.firstObservedAt, sourceEventAt: it.sourceEventAt });
+  }
+  return { ...q, entries };
+}
+
+// The next n queued entries, oldest first, skipping ids a pending file already covers.
+export function nextThreadBatch(q: ThreadQueue, n: number, exclude: ReadonlySet<string> = new Set()): ThreadQueueEntry[] {
+  return q.entries.filter((e) => !exclude.has(e.id)).slice(0, Math.max(0, n));
+}
+
+// Settled ids leave the queue and are remembered (bounded, oldest evicted).
+export function settleThreads(q: ThreadQueue, settledIds: string[]): ThreadQueue {
+  const gone = new Set(settledIds);
+  return {
+    ...q,
+    entries: q.entries.filter((e) => !gone.has(e.id)),
+    done: [...q.done, ...settledIds].slice(-DONE_CAP),
+  };
 }
 
 // ─── Storage ────────────────────────────────────────────────────────
@@ -145,7 +292,11 @@ async function getKey<T>(key: string): Promise<T | undefined> {
 
 export async function loadIncrementalSettings(): Promise<IncrementalSettings> {
   const raw = await getKey<Partial<IncrementalSettings>>(SETTINGS_KEY);
-  return { enabled: raw?.enabled === true, intervalMinutes: clampInterval(raw?.intervalMinutes) };
+  return {
+    enabled: raw?.enabled === true,
+    intervalMinutes: clampInterval(raw?.intervalMinutes),
+    threadsPerTick: clampThreads(raw?.threadsPerTick),
+  };
 }
 
 async function loadSeen(source: IncrementalSource): Promise<string[]> {
@@ -175,6 +326,27 @@ async function setGap(source: IncrementalSource, gap: boolean): Promise<void> {
   const map = await loadGap();
   map[source] = gap;
   await chrome.storage.local.set({ [GAP_KEY]: map });
+}
+
+async function loadThreadQueue(): Promise<ThreadQueue> {
+  const raw = await getKey<Partial<ThreadQueue>>(THREADQ_KEY);
+  return {
+    entries: Array.isArray(raw?.entries) ? raw.entries : [],
+    done: Array.isArray(raw?.done) ? raw.done : [],
+    seeded: raw?.seeded === true,
+  };
+}
+
+async function saveThreadQueue(q: ThreadQueue): Promise<void> {
+  await chrome.storage.local.set({ [THREADQ_KEY]: q });
+}
+
+async function loadBackfill(): Promise<BackfillMap> {
+  return (await getKey<BackfillMap>(BACKFILL_KEY)) ?? {};
+}
+
+async function saveBackfill(map: BackfillMap): Promise<void> {
+  await chrome.storage.local.set({ [BACKFILL_KEY]: map });
 }
 
 async function recordLast(run: SourceRun): Promise<void> {
@@ -232,8 +404,10 @@ async function reconcilePending(): Promise<void> {
   const remaining: PendingWrite[] = [];
   for (const p of await loadPending()) {
     const s = await settleDownload(p.downloadId, 0);
-    if (s === 'complete') await addSeen(p.source, p.ids);
-    else if (s === 'in_progress') remaining.push(p);
+    if (s === 'complete') {
+      await addSeen(p.source, p.ids);
+      if (p.completesThreads) await saveThreadQueue(settleThreads(await loadThreadQueue(), p.ids));
+    } else if (s === 'in_progress') remaining.push(p);
   }
   await savePending(remaining);
 }
@@ -247,9 +421,36 @@ function randomSuffix(): string {
 export interface TickOptions {
   // Tests shorten the wait for Chrome to finish a file.
   settleTimeoutMs?: number;
+  // Tests drop the pause between thread fetches and between backfill segments.
+  pauseMs?: number;
 }
 
-async function collectSource(source: IncrementalSource, settleTimeoutMs: number): Promise<SourceRun> {
+// Writes one observation file and reports how Chrome settled it. Throws when the
+// file cannot start or Chrome interrupts it, so the caller marks nothing observed.
+async function writeObservation(
+  source: IncrementalSource,
+  posts: ObservationPost[],
+  engine: string,
+  settleTimeoutMs: number
+): Promise<{ file: string; downloadId: number; settled: 'complete' | 'in_progress'; observedAt: string }> {
+  const observedAt = new Date();
+  const file = observationFileName(source, observedAt, randomSuffix());
+  const started = await startFileDownload({
+    url: 'data:application/json;charset=utf-8,' + encodeURIComponent(buildObservationFile(source, observedAt.toISOString(), posts, engine)),
+    filename: sanitizeFilePath(file),
+    saveAs: false,
+  });
+  if ('error' in started) throw new Error(started.error);
+  const settled = await settleDownload(started.downloadId, settleTimeoutMs);
+  if (settled === 'interrupted') {
+    throw new Error('Chrome interrupted the file; its posts stay uncollected and the next tick retries them');
+  }
+  return { file, downloadId: started.downloadId, settled, observedAt: observedAt.toISOString() };
+}
+
+type CollectMode = { kind: 'tick' } | { kind: 'backfill'; startCursor: string | null; maxPages: number };
+
+async function collectSource(source: IncrementalSource, settleTimeoutMs: number, mode: CollectMode = { kind: 'tick' }): Promise<SourceRun> {
   const startedAt = new Date().toISOString();
   const finish = (fields: Partial<SourceRun> & Pick<SourceRun, 'status'>): SourceRun => ({
     source,
@@ -259,6 +460,8 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number)
     alreadySeen: 0,
     ...fields,
   });
+  const backfill = mode.kind === 'backfill';
+  const engine = backfill ? CAPTURE_ENGINE_BACKFILL : CAPTURE_ENGINE_FAST;
 
   try {
     if (!(await hasAccess())) {
@@ -270,6 +473,7 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number)
 
     const pendingIds = (await loadPending()).filter((p) => p.source === source).flatMap((p) => p.ids);
     const seenList = await loadSeen(source);
+    // The same seen set serves ticks and backfill, so a post is written once.
     const seen = new Set([...seenList, ...pendingIds]);
     // A baseline exists once any post has been observed for this source. Before
     // that, the first walk is simply the start of the record, not a gap.
@@ -279,25 +483,27 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number)
     let writeError: string | undefined;
     const deliver = async (posts: ObservedPost[]): Promise<void> => {
       try {
-        const observedAt = new Date();
-        const file = observationFileName(source, observedAt, randomSuffix());
-        const started = await startFileDownload({
-          url: 'data:application/json;charset=utf-8,' + encodeURIComponent(buildObservationFile(source, observedAt.toISOString(), posts)),
-          filename: sanitizeFilePath(file),
-          saveAs: false,
-        });
-        if ('error' in started) throw new Error(started.error);
+        const w = await writeObservation(source, posts, engine, settleTimeoutMs);
         const ids = posts.flatMap((p) => p.ids);
-        const s = await settleDownload(started.downloadId, settleTimeoutMs);
-        if (s === 'complete') {
+        if (w.settled === 'complete') {
           await addSeen(source, ids);
-          written = { file, pending: false };
-        } else if (s === 'in_progress') {
-          const pending = await loadPending();
-          await savePending([...pending, { source, downloadId: started.downloadId, file, ids }]);
-          written = { file, pending: true };
+          written = { file: w.file, pending: false };
         } else {
-          throw new Error('Chrome interrupted the file; its posts stay uncollected and the next tick retries them');
+          const pending = await loadPending();
+          await savePending([...pending, { source, downloadId: w.downloadId, file: w.file, ids }]);
+          written = { file: w.file, pending: true };
+        }
+        // A bookmark whose thread is not known complete waits for the trickle.
+        if (source === 'bookmarks') {
+          const now = w.observedAt; // the file's own time, so firstObservedAt matches it
+          const items = posts
+            .filter((p) => deriveThreadComplete(p.doc) !== true)
+            .map((p) => ({
+              id: p.doc.metadata.tweetId,
+              firstObservedAt: now,
+              sourceEventAt: eventTimeFromSortIndex(p.sortIndex, p.doc.metadata.date, now),
+            }));
+          await saveThreadQueue(enqueueThreads(await loadThreadQueue(), items));
         }
       } catch (err) {
         writeError = err instanceof Error ? err.message : String(err);
@@ -308,7 +514,12 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number)
     const result = await runGraphqlBatchExport({
       source,
       expandThreads: false,
-      incremental: { seen, maxPages: INCREMENTAL_MAX_PAGES, deliver },
+      incremental: {
+        seen,
+        maxPages: backfill ? mode.maxPages : INCREMENTAL_MAX_PAGES,
+        deliver,
+        ...(backfill ? { deep: { startCursor: mode.startCursor } } : {}),
+      },
     });
 
     if (!result) {
@@ -318,7 +529,7 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number)
       });
     }
 
-    if (result.windowFull && hadBaseline) await setGap(source, true);
+    if (!backfill && result.windowFull && hadBaseline) await setGap(source, true);
     const gap = (await loadGap())[source] === true;
 
     let status: RunStatus = 'done';
@@ -339,10 +550,90 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number)
       pendingWrite: written?.pending,
       windowFull: result.windowFull,
       gap,
+      frontier: result.frontier,
+      feedEnded: result.feedEnded,
       error,
     });
   } catch (err) {
     return finish({ status: 'error', error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+// ─── Thread trickle ─────────────────────────────────────────────────
+
+// Re-fetches TweetDetail for up to `limit` queued bookmarks (Auto Full's detail
+// path, one at a time, paced) and writes the completed documents as one new
+// immutable file. A rate-limit answer ends it at once and the rest stay queued.
+export async function runThreadTrickle(limit: number, settleTimeoutMs: number, pauseMs?: number): Promise<ThreadRun> {
+  const startedAt = new Date().toISOString();
+  const run = (f: Partial<ThreadRun> & Pick<ThreadRun, 'status'>): ThreadRun => ({
+    startedAt,
+    attempted: 0,
+    completed: 0,
+    gone: 0,
+    remaining: 0,
+    ...f,
+  });
+  const record = async (r: ThreadRun): Promise<ThreadRun> => {
+    await chrome.storage.local.set({ [THREADS_LAST_KEY]: r });
+    return r;
+  };
+  try {
+    let q = await loadThreadQueue();
+    if (!q.seeded) {
+      // First run after the queue was introduced: bookmarks observed earlier were
+      // captured by Auto Fast, so their threads are unknown. Queue them once.
+      q = enqueueThreads(
+        { ...q, seeded: true },
+        (await loadSeen('bookmarks')).map((id) => ({ id, firstObservedAt: null, sourceEventAt: null }))
+      );
+      await saveThreadQueue(q);
+    }
+    if (limit <= 0 || q.entries.length === 0) return await record(run({ status: 'done', remaining: q.entries.length }));
+    if (!(await hasAccess())) return await record(run({ status: 'permission-missing', remaining: q.entries.length }));
+
+    const inFlight = new Set((await loadPending()).filter((p) => p.completesThreads).flatMap((p) => p.ids));
+    const batch = nextThreadBatch(q, limit, inFlight);
+    const res = await completeThreads(batch.map((e) => e.id), pauseMs);
+    const base = { attempted: batch.length, completed: res.completed.length, gone: res.gone.length };
+    const status: RunStatus = res.authExpired
+      ? 'auth-expired'
+      : res.needsCapture
+        ? 'needs-capture'
+        : res.rateLimited
+          ? 'rate-limited'
+          : 'done';
+
+    let file: string | undefined;
+    let error: string | undefined;
+    let settledIds = [...res.gone];
+    if (res.completed.length > 0) {
+      const meta = new Map(batch.map((e) => [e.id, e]));
+      const posts: ObservationPost[] = res.completed.map((c) => ({
+        doc: c.doc,
+        ids: [...new Set([c.id, c.doc.metadata.tweetId])],
+        threadComplete: true,
+        firstObservedAt: meta.get(c.id)?.firstObservedAt ?? null,
+        sourceEventAt: meta.get(c.id)?.sourceEventAt ?? null,
+      }));
+      try {
+        const w = await writeObservation('bookmarks', posts, CAPTURE_ENGINE_FULL_DETAIL, settleTimeoutMs);
+        file = w.file;
+        const ids = res.completed.map((c) => c.id);
+        if (w.settled === 'complete') settledIds = [...settledIds, ...ids];
+        else await savePending([...(await loadPending()), { source: 'bookmarks', downloadId: w.downloadId, file: w.file, ids, completesThreads: true }]);
+      } catch (err) {
+        // Nothing leaves the queue: the next tick fetches these again.
+        error = err instanceof Error ? err.message : String(err);
+        file = undefined;
+        settledIds = [...res.gone];
+      }
+    }
+    q = settleThreads(await loadThreadQueue(), settledIds);
+    await saveThreadQueue(q);
+    return await record(run({ ...base, status: error ? 'write-failed' : status, file, error, remaining: q.entries.length }));
+  } catch (err) {
+    return await record(run({ status: 'error', error: err instanceof Error ? err.message : String(err) }));
   }
 }
 
@@ -367,10 +658,105 @@ export async function runIncrementalCollection(opts: TickOptions = {}): Promise<
       await recordLast(run);
       if (run.status === 'auth-expired' || run.status === 'rate-limited') break;
     }
+    // The trickle spends TweetDetail budget, so it runs only when the walks were not
+    // stopped by auth or a rate limit, and after them so new posts come first.
+    if (!runs.some((r) => r.status === 'auth-expired' || r.status === 'rate-limited')) {
+      await runThreadTrickle((await loadIncrementalSettings()).threadsPerTick, settleTimeoutMs, opts.pauseMs);
+    }
   } finally {
     await chrome.storage.local.remove(LOCK_KEY);
   }
   return runs;
+}
+
+// ─── Backfill ───────────────────────────────────────────────────────
+
+export interface BackfillOptions extends TickOptions {
+  // Pages (about 20 posts each) to read per source. Bookmarks default to the whole
+  // feed (a generous ceiling); likes default to a window of about 1000 posts.
+  bookmarkPages?: number;
+  likesPages?: number;
+  segmentPages?: number;
+  // Forget saved backfill progress and start again from the top of the feed.
+  restart?: boolean;
+  sources?: IncrementalSource[];
+}
+
+export interface BackfillReport {
+  source: IncrementalSource;
+  status: RunStatus | 'already-done';
+  exported: number;
+  pages: number;
+  done: boolean;
+  error?: string;
+}
+
+// One-time, resumable Resume-style backfill: bookmarks to the end of the feed, then
+// a window of likes, into the same archive and record shape as the hourly tick. It
+// reads the feed from the top in paced segments of BACKFILL_SEGMENT_PAGES pages (one
+// file each), shares the per-source seen set with the ticks (a post is never written
+// twice), and keeps its own cursor, so manual Resume runs are untouched. A segment
+// that hits an error or rate limit does not advance the cursor: calling backfill()
+// again repeats that segment (already-written posts are skipped) and goes on. When a
+// source finishes, its gap flag is cleared: the backfill started at the top of the
+// feed, so nothing newer than its window is unobserved.
+export async function runBackfill(opts: BackfillOptions = {}): Promise<BackfillReport[]> {
+  const settleTimeoutMs = opts.settleTimeoutMs ?? SETTLE_TIMEOUT_MS;
+  const pauseMs = opts.pauseMs ?? BACKFILL_SEGMENT_PAUSE_MS;
+  const segmentPages = Math.max(1, opts.segmentPages ?? BACKFILL_SEGMENT_PAGES);
+  const budgets: Record<IncrementalSource, number> = {
+    bookmarks: opts.bookmarkPages ?? BACKFILL_BOOKMARK_MAX_PAGES,
+    likes: opts.likesPages ?? BACKFILL_LIKES_MAX_PAGES,
+  };
+  const sources = (opts.sources ?? ['bookmarks', 'likes']).filter((x) => INCREMENTAL_SOURCES.includes(x));
+  if (graphqlBatchProgress().status === 'running' || !(await acquireLock())) {
+    return sources.map((source) => ({ source, status: 'busy' as const, exported: 0, pages: 0, done: false }));
+  }
+  const reports: BackfillReport[] = [];
+  try {
+    await reconcilePending();
+    for (const source of sources) {
+      const map = await loadBackfill();
+      const now = new Date().toISOString();
+      let state: BackfillState =
+        !opts.restart && map[source]
+          ? map[source]
+          : { cursor: null, pages: 0, maxPages: budgets[source], exported: 0, done: false, startedAt: now, updatedAt: now };
+      if (state.done) {
+        reports.push({ source, status: 'already-done', exported: state.exported, pages: state.pages, done: true });
+        continue;
+      }
+      let stop: SourceRun | undefined;
+      while (!state.done) {
+        const pages = Math.min(segmentPages, state.maxPages - state.pages);
+        const run = await collectSource(source, settleTimeoutMs, { kind: 'backfill', startCursor: state.cursor, maxPages: pages });
+        await recordLast(run);
+        if (run.status !== 'done') {
+          stop = run;
+          break;
+        }
+        const ended = run.feedEnded === true || !run.frontier;
+        state = {
+          ...state,
+          cursor: run.frontier ?? null,
+          pages: state.pages + pages,
+          exported: state.exported + run.exported,
+          done: ended || state.pages + pages >= state.maxPages,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveBackfill({ ...(await loadBackfill()), [source]: state });
+        await chrome.storage.local.set({ [LOCK_KEY]: { startedAt: Date.now() } }); // still alive
+        if (state.done) await acknowledgeGap(source);
+        else if (pauseMs > 0) await new Promise((r) => setTimeout(r, pauseMs));
+      }
+      reports.push({ source, status: stop?.status ?? 'done', exported: state.exported, pages: state.pages, done: state.done, error: stop?.error });
+      // Auth or rate-limit failures are account-wide: leave the other source for later.
+      if (stop && (stop.status === 'auth-expired' || stop.status === 'rate-limited' || stop.status === 'permission-missing')) break;
+    }
+  } finally {
+    await chrome.storage.local.remove(LOCK_KEY);
+  }
+  return reports;
 }
 
 // ─── Schedule ───────────────────────────────────────────────────────
@@ -394,6 +780,7 @@ export async function setIncrementalSettings(patch: Partial<IncrementalSettings>
   const next = {
     enabled: patch.enabled ?? current.enabled,
     intervalMinutes: clampInterval(patch.intervalMinutes ?? current.intervalMinutes),
+    threadsPerTick: clampThreads(patch.threadsPerTick ?? current.threadsPerTick),
   };
   await chrome.storage.local.set({ [SETTINGS_KEY]: next });
   await syncAlarm();
@@ -406,6 +793,8 @@ export async function incrementalStatus(): Promise<{
   last: Partial<Record<IncrementalSource, SourceRun>>;
   gap: Partial<Record<IncrementalSource, boolean>>;
   pendingWrites: number;
+  threads: { queued: number; done: number; last: ThreadRun | undefined };
+  backfill: BackfillMap;
   seenCounts: Record<IncrementalSource, number>;
 }> {
   const seen = (await getKey<SeenMap>(SEEN_KEY)) ?? {};
@@ -415,6 +804,12 @@ export async function incrementalStatus(): Promise<{
     last: (await getKey<Partial<Record<IncrementalSource, SourceRun>>>(LAST_KEY)) ?? {},
     gap: await loadGap(),
     pendingWrites: (await loadPending()).length,
+    threads: {
+      queued: (await loadThreadQueue()).entries.length,
+      done: (await loadThreadQueue()).done.length,
+      last: await getKey<ThreadRun>(THREADS_LAST_KEY),
+    },
+    backfill: await loadBackfill(),
     seenCounts: {
       likes: (seen.likes ?? []).length,
       bookmarks: (seen.bookmarks ?? []).length,
@@ -422,7 +817,7 @@ export async function incrementalStatus(): Promise<{
   };
 }
 
-// After a backfill covers the older posts, clear the gap flag for that source.
+// Clears the gap flag for a source (runBackfill does this when it finishes).
 export async function acknowledgeGap(source: IncrementalSource): Promise<void> {
   await setGap(source, false);
 }
@@ -439,5 +834,9 @@ export function initIncremental(): void {
     status: incrementalStatus,
     runNow: runIncrementalCollection,
     acknowledgeGap,
+    // Set how many bookmarks per tick get their thread completed (0 = off).
+    setThreadsPerTick: (n: number) => setIncrementalSettings({ threadsPerTick: n }),
+    // One-time backfill; safe to call again to resume. See docs/INCREMENTAL.md.
+    backfill: runBackfill,
   };
 }

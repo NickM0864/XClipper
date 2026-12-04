@@ -34,7 +34,7 @@ import {
   tweetDetailFocalTweetNode,
   tweetDetailToDocument,
 } from '../graphql/tweet-detail';
-import { getVariables, paginateTimeline, setVariablesParam } from '../graphql/timeline';
+import { getVariables, paginateTimeline, setVariablesParam, sortIndexOf } from '../graphql/timeline';
 import { loadSettings } from '../shared/settings';
 import { recordExport } from '../shared/review-prompt';
 import {
@@ -143,6 +143,46 @@ async function fetchTweetDetailDoc(id: string, sourceUrl?: string): Promise<Twee
   return { doc: tweetDetailToDocument(json, id, sourceUrl, embeds), incomplete: rateLimited };
 }
 
+// Thread completion (incremental.ts): re-fetch TweetDetail for each id, one at a
+// time and paced, exactly as Auto Full does, and map it to a Document. Stops at the
+// first rate-limit signal and leaves the rest untouched. A post X reports gone
+// (deleted, protected) is returned in `gone`; any other failure leaves it queued.
+export interface ThreadCompletionResult {
+  completed: { id: string; doc: Document }[];
+  gone: string[];
+  rateLimited: boolean;
+  // No TweetDetail request has been observed yet, so nothing could be fetched.
+  needsCapture: boolean;
+  // X answered 401/403: the session is gone; nothing was marked gone.
+  authExpired: boolean;
+}
+export async function completeThreads(ids: string[], pauseMs = 1500): Promise<ThreadCompletionResult> {
+  const out: ThreadCompletionResult = { completed: [], gone: [], rateLimited: false, needsCapture: false, authExpired: false };
+  if (ids.length > 0 && !templates.TweetDetail) return { ...out, needsCapture: true };
+  const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo(), KEEPALIVE_MS);
+  try {
+    for (const id of ids) {
+      try {
+        const full = await fetchTweetDetailDoc(id);
+        if (full === null) return { ...out, needsCapture: true };
+        if (full.incomplete) return { ...out, rateLimited: true };
+        out.completed.push({ id, doc: full.doc });
+      } catch (err) {
+        if (classify(err) === 'rate-limit') return { ...out, rateLimited: true };
+        if (/X GraphQL responded (401|403)\b/.test(err instanceof Error ? err.message : String(err))) {
+          return { ...out, authExpired: true };
+        }
+        if (classify(err) === 'permanent') out.gone.push(id);
+        else return out; // transient failure after retries: stop, keep the rest queued
+      }
+      if (pauseMs > 0) await sleep(pauseMs);
+    }
+    return out;
+  } finally {
+    clearInterval(keepAlive);
+  }
+}
+
 // Most TweetDetail embeds an article can name. An article with embedded posts is
 // rare and usually has one or two; the cap stops a pathological one from eating
 // the run's TweetDetail budget (the ones past it still render as links).
@@ -210,6 +250,10 @@ export interface GraphqlBatchResult {
   windowFull?: boolean;
   // The feed walk stopped on an error (auth, rate limit, network).
   feedError?: unknown;
+  // Deep incremental runs only: the cursor of the page after the last one fully
+  // read (null at the end of the feed), and whether the feed ran out.
+  frontier?: string | null;
+  feedEnded?: boolean;
 }
 
 // Incremental collection (incremental.ts) — a scheduled run hands the posts it
@@ -220,6 +264,8 @@ export interface ObservedPost {
   doc: Document;
   // Every id this post can be presented under (feed id and canonical id).
   ids: string[];
+  // sortIndex of the feed entry that carried the post (see eventTimeFromSortIndex).
+  sortIndex?: string;
 }
 export interface IncrementalCapture {
   seen: ReadonlySet<string>;
@@ -227,6 +273,9 @@ export interface IncrementalCapture {
   // walks the newest ~200 posts, not the whole history.
   maxPages: number;
   deliver: (posts: ObservedPost[]) => Promise<void>;
+  // Backfill: read from this cursor (null = the top of the feed) in Resume's deep,
+  // paced mode, ignoring and never touching the manual Resume cursor.
+  deep?: { startCursor: string | null };
 }
 
 // Which captured GraphQL operations back each source, + a label for progress.
@@ -524,7 +573,7 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
   // frontier (deep backfill). Date range deep-scans from the top for a tweet-date
   // window — like Recent's start, but it must reach deep, so it shares Resume's
   // page budget and pacing without ever touching the resume cursor (#83).
-  const fetchMode = opts.paginate ?? 'recent';
+  const fetchMode = incremental?.deep ? 'resume' : (opts.paginate ?? 'recent');
   const deepCrawl = fetchMode === 'resume' || fetchMode === 'dateRange';
   const resumeCursors = await loadResumeCursors();
   const dateCursors = fetchMode === 'dateRange' ? await loadDateCursors() : {};
@@ -535,7 +584,9 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
   const feedStart = (templateUrl: string, cursorKey: string): { url: string; frontier: string | null } => {
     const vars = JSON.parse(getVariables(templateUrl)) as Record<string, unknown>;
     delete vars.cursor;
-    if (fetchMode === 'resume' && resumeCursors[cursorKey]) vars.cursor = resumeCursors[cursorKey];
+    if (incremental?.deep) {
+      if (incremental.deep.startCursor) vars.cursor = incremental.deep.startCursor;
+    } else if (fetchMode === 'resume' && resumeCursors[cursorKey]) vars.cursor = resumeCursors[cursorKey];
     else if (fetchMode === 'dateRange') {
       const d = dateCursors[cursorKey];
       if (d && d.from === dateWindow.from && d.to === dateWindow.to) vars.cursor = d.cursor;
@@ -560,6 +611,7 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
     // canonical id (edited tweets), so we must ledger
     // this one too or the post re-exports every run.
     feedId: string;
+    sortIndex?: string;
     // Set once the Auto Fast pipeline already streamed this item to disk during
     // collection, so the final write phase skips it.
     written?: boolean;
@@ -670,7 +722,7 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
     // Auto Fast still fetches a reply to someone else: the posts it answers
     // only come with TweetDetail (issue #154).
     const needsExpand = doc.metadata.type === 'article' || expandThreads || repliesToAnotherAuthor(payload);
-    const item: Item = { doc, needsExpand, ledger: !needsExpand, feedId };
+    const item: Item = { doc, needsExpand, ledger: !needsExpand, feedId, sortIndex: sortIndexOf(raw) };
     selected.push(item);
     // Stream complete (non-article) roots to disk as they arrive, so their
     // downloads overlap the rest of the crawl instead of piling up at the end.
@@ -805,7 +857,7 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
   if (incremental) {
     const observed: ObservedPost[] = selected
       .filter((s) => s.ledger)
-      .map((s) => ({ doc: s.doc, ids: [...new Set([s.feedId, s.doc.metadata.tweetId])] }));
+      .map((s) => ({ doc: s.doc, ids: [...new Set([s.feedId, s.doc.metadata.tweetId])], sortIndex: s.sortIndex }));
     const windowFull = pagesRead >= incremental.maxPages && !sawKnown;
     try {
       if (observed.length > 0) await incremental.deliver(observed);
@@ -827,7 +879,8 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
       done: exported,
     });
     log(`incremental ${source}: ${exported} new, ${skipped} already seen${windowFull ? ' (window full)' : ''}`);
-    return { exported, skipped, folder: '', rateLimited, windowFull, feedError };
+    const feedEnded = !feedError && (postsFeed.frontier == null || pagesRead < incremental.maxPages);
+    return { exported, skipped, folder: '', rateLimited, windowFull, feedError, frontier: postsFeed.frontier, feedEnded };
   }
 
   // 4) Write the rest. Completed backlog items (retryItems) go first, then this

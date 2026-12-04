@@ -55,7 +55,9 @@ actual path, not the documentation.
 | Sources | same | `likes`, then `bookmarks`, sequentially. An auth or rate-limit failure ends the pass. |
 | Output | `Downloads/xclipper-incremental/<source>-<UTC time>-<random>.json` | One immutable file per source per tick. Names never repeat, so nothing is overwritten. |
 | Overlap | `incremental.ts` | A storage lock plus the in-memory run flag. A tick that finds a run in flight returns `busy`. A lock older than 30 minutes is taken over. |
-| Status | `xclipperIncremental.status()` | Settings, last run per source, pending writes, seen counts, gap flag. |
+| Thread trickle | `incremental.ts` (`runThreadTrickle`), `graphql-batch.ts` (`completeThreads`) | After the walks, up to `threadsPerTick` (default 10, 0 = off, max 50) queued bookmarks are re-fetched through TweetDetail, the Auto Full path, one at a time with a 1.5 s pause. Section 9. |
+| Backfill | `xclipperIncremental.backfill()` | One-time, resumable. Section 5. |
+| Status | `xclipperIncremental.status()` | Settings, last run per source, pending writes, seen counts, gap flag, thread queue, backfill progress. |
 
 The patch adds no popup UI. Control is through DevTools on the service worker, the
 same way upstream exposes `xclipperFastBatch`.
@@ -76,8 +78,11 @@ Each file is one JSON object:
       "source": "likes",
       "tweetId": "2046902326657749114",
       "observedAt": "2026-12-04T17:30:00.123Z",
+      "firstObservedAt": "2026-12-04T17:30:00.123Z",
       "postedAt": "…the post's own created_at, as upstream maps it…",
       "sourceEventAt": null,
+      "threadComplete": "unknown",
+      "captureEngine": "auto-fast",
       "document": { "version": 1, "metadata": { "…": "…" }, "body": { "…": "…" } }
     }
   ]
@@ -88,10 +93,19 @@ Each file is one JSON object:
   text, quoted posts, thread, article, and media. No new tweet schema is introduced.
 - `source` is `likes` or `bookmarks`. A post in both sources appears once in each
   file, so both associations are kept.
-- `observedAt` is when the collector saw the post. `sourceEventAt` is **always
-  `null`**: the feed responses this patch reads carry no like or bookmark timestamp,
-  and none is invented. If a future X response carries one, it should populate that
-  field.
+- `observedAt` is when this file was written. `firstObservedAt` is when the collector
+  first saw the post for this source (equal to `observedAt` except in a thread-completion
+  file, which carries the original value).
+- `sourceEventAt` is when you liked or bookmarked the post, **when it can be derived**,
+  else `null` (section 8). `firstObservedAt` is the proxy that always exists.
+- `threadComplete` is `true` when the document came through a TweetDetail fetch
+  (a thread, an article, or a thread-completion file), `"unknown"` for a lone tweet
+  from a feed page (it may be the head of a self-thread Auto Fast did not expand), and
+  `false` is reserved for a fetch that proved truncation (not produced today).
+- `captureEngine` is `auto-fast`, `auto-fast-backfill` or `auto-full-detail`.
+- Schema stays `1`: these fields were added, none changed or removed. A tweetId can
+  appear in more than one file (first observation, later a completed thread). Consumers
+  should take the record with `threadComplete: true` if there is one, else the earliest.
 - No authorization header, CSRF token, cookie, or session value is written. A test
   asserts this on every export.
 
@@ -106,7 +120,7 @@ Each file is one JSON object:
 - **Gap flag, not silent loss.** A tick reads a fixed window of about 200 posts. If
   that window contains no post already observed and the source had a baseline, the
   older posts beyond it may be unobserved. The source is then flagged `gap: true`.
-  The flag stays set until you clear it with `acknowledgeGap` (section 6). A first
+  The flag stays set until you clear it with `acknowledgeGap` (section 5). A first
   run never raises the flag, since it only starts the record.
 - **Rate limits and expired sessions stop the pass.** The status is `rate-limited`
   or `auth-expired`, and the remaining sources are skipped. Nothing retries inside
@@ -175,23 +189,44 @@ in. Check the Ubuntu side with `ls /mnt/x_event_log`. Test first with
 
 ## 5. Backfill of history
 
-The collector starts from now, not from your full history. For older posts, use
-upstream's existing Auto Fast **Resume** mode, which walks the feed deep and saves
-its own cursor:
+The hourly collector starts from now. To load older posts into the same archive, run the
+built-in backfill from the service worker's DevTools console:
 
-1. In the popup's Auto Fast controls, pick the source (likes or bookmarks), choose the
-   Resume fetch mode, and set the batch format to JSON (the popup labels may differ
-   slightly; the setting is upstream's batch format). Run it, and repeat until it
-   reports no new posts. Checked in code only, not in the popup UI.
-2. Its files go to `Downloads\xclipper-batch-<time>\` (`data.json`, or one file per
-   post). They are not in the incremental folder, so the sync script does not pick
-   them up. Copy them into `C:\x_event_log` yourself, or extend the script's `-Source`.
-3. Overlap: a backfill post that the collector later sees again is written **once more**
-   in the incremental archive, because the backfill does not share the collector's
-   seen-set. This is a known duplicate across archives, not a duplicate within one.
-   Dedupe on `tweetId` plus `source` downstream if you need a single record.
-4. After a backfill that reaches the end of the feed, clear the gap flag:
-   `await xclipperIncremental.acknowledgeGap('likes')` (and `'bookmarks'`).
+```js
+await xclipperIncremental.backfill()                          // bookmarks (whole feed), then likes (a window)
+await xclipperIncremental.backfill({ likesPages: 100 })       // a wider likes window (~20 posts a page)
+await xclipperIncremental.backfill({ sources: ['bookmarks'] }) // one source only
+await xclipperIncremental.backfill({ restart: true })         // forget progress, start from the top
+```
+
+It is a Resume-mode walk (deep, paced at 250 ms a page) with these properties:
+
+- **Same archive, same record shape.** Files land in `Downloads/xclipper-incremental/`
+  as `<source>-<time>-<random>.json`, one per segment of 10 pages (about 200 posts),
+  with `captureEngine: "auto-fast-backfill"`. Bookmarks run to the end of the feed (a
+  ceiling of 500 pages); likes stop after `likesPages` (default 50, about 1000 posts).
+- **Shares the seen set.** A post the hourly tick already wrote, or an earlier segment
+  wrote, is skipped, so no post is written twice. (Earlier versions of this patch said
+  the opposite; that applied only to upstream's separate Resume run, which is unchanged.)
+- **Own cursor.** Progress is stored under `xclipper_incremental_backfill`, not in
+  upstream's Resume cursor (`xclipper_fast_resume`), so manual Resume runs are not
+  disturbed. Manual Resume also keeps its separate export ledger.
+- **Resumable.** A segment that hits a rate limit, expired session or write failure does
+  not advance the cursor and the call returns the status. Call `backfill()` again later
+  (minutes after a rate limit); it repeats that segment, skipping what was written, and
+  continues. A finished source reports `already-done`.
+- **Exclusive.** It takes the same lock as a tick, so a tick during a backfill returns
+  `busy`, and a backfill during a tick returns `busy`. Keep Chrome open; the service
+  worker is kept alive while it runs. Progress: `(await xclipperIncremental.status()).backfill`.
+- **Gap flag.** The walk starts at the top, so nothing newer than its window is
+  unobserved. When a source finishes (feed end, or the likes window), its gap flag is
+  cleared automatically. For likes this means likes older than the window are
+  intentionally not captured; widen `likesPages` to take more. A backfill stopped by an
+  error leaves the flag alone. `acknowledgeGap(source)` is still available by hand.
+- Backfilled bookmarks join the thread queue (section 9) like any other.
+
+For a very large history you can still use upstream's popup Resume mode; its files go to
+`Downloads\xclipper-batch-<time>\`, outside the incremental folder and its dedup.
 
 ## 6. Rebase on upstream
 
@@ -223,7 +258,7 @@ When `graphql-batch.ts` conflicts, keep upstream's structure and re-apply the
 ### Automated (synthetic)
 
 - `npx tsc --noEmit`: clean.
-- `npx vitest run`: **601 passed, 9 skipped** (upstream 582 + 19 new). The 9 skipped
+- `npx vitest run`: **622 passed, 9 skipped** (upstream 582 + 19 collector tests + 21 thread/backfill/event-time tests in `tests/incremental-threads.test.ts`). Two unhandled errors from `tests/message-routes.test.ts` stub storage also occur on the base commit. The 9 skipped
   were skipped upstream.
 - `npm run build:chrome`: builds.
 - Mutation checks, to confirm the tests catch the defects they name:
@@ -266,11 +301,101 @@ Not run from here, and they need you:
 - Windows: run the sync script once with a sample file and confirm it appears in the
   share and the Downloads copy is removed.
 
-## 8. Remaining uncertainties
+## 8. Event time: `sourceEventAt` and `firstObservedAt`
 
-- **Likes and bookmarks timestamps.** Not available in the feed response this reads,
-  so `sourceEventAt` is `null`. The like or bookmark time may still be recoverable from
-  another X response; that is unverified.
+**Finding.** The Likes and Bookmarks GraphQL responses carry no "liked at" or "bookmarked
+at" field that this code reads or that any fixture in the repo contains (no fixture in
+`tests/fixtures` has a `sortIndex`). Each timeline entry does have the field `sortIndex`
+(`entryId`, `sortIndex`, `content`). X orders the feed by it, and for these feeds it is
+a numeric string in Snowflake layout, the same as a tweet id.
+
+**What is implemented.** `parseTimelinePage` (`src/graphql/timeline.ts`) remembers each
+entry's `sortIndex` against its tweet object (module entries share the module's value).
+`eventTimeFromSortIndex` decodes the millisecond timestamp
+(`(sortIndex >> 22) + 1288834974657`) and returns it as an ISO time **only if** it is a
+15-20 digit number, is not earlier than the post's `postedAt` (minus 5 minutes) and is not
+later than the observation time (plus 5 minutes). Otherwise `sourceEventAt` is `null`.
+`firstObservedAt` is always written.
+
+**Reliability, stated plainly.**
+- That `sortIndex` is a Snowflake minted when the like or bookmark was placed in your
+  feed is my knowledge of how X's feeds behave. It is **not confirmed here**: this VM has
+  no captured Likes or Bookmarks response, and the unit tests use synthetic sortIndex
+  values. The plausibility window rejects values that are clearly not times, but it cannot
+  prove a plausible value is the like time. Treat `sourceEventAt` as unverified until the
+  owner check below passes.
+- For a backfilled post it should be the real historical like or bookmark time (the point
+  of the field); `observedAt` is meaningless there.
+- The first page of a tick is newest-first, so the value should fall between `postedAt`
+  and `observedAt` and decrease down the feed. If your live files show `sourceEventAt`
+  null on every record, X's `sortIndex` is not a Snowflake for that feed and `firstObservedAt`
+  is the only proxy.
+
+## 9. Complete threads for bookmarks
+
+Auto Fast skips self-thread expansion, so a bookmarked thread's captured record may hold
+only its first post. The trickle fixes that without a burst:
+
+1. When a bookmark file is written, each bookmark that is not already a thread or article
+   (`threadComplete` would be `"unknown"`) is added to a persisted queue
+   (`xclipper_incremental_threadq`). On the first run after upgrade, bookmarks observed
+   earlier (the seen set) are queued once as well, with `firstObservedAt: null`.
+2. After the likes and bookmarks walks, if neither stopped on auth or a rate limit, up to
+   `threadsPerTick` queued bookmarks (oldest first) go through the same TweetDetail fetch
+   Auto Full uses, one at a time, 1.5 s apart. Set the budget with
+   `await xclipperIncremental.setThreadsPerTick(n)`; 0 turns it off.
+3. The completed documents are written as one **new immutable file**
+   (`bookmarks-<time>-<random>.json`, `captureEngine: "auto-full-detail"`,
+   `threadComplete: true`, same record shape). The original record is not edited. Carried
+   over: `firstObservedAt`, and `sourceEventAt` when it was derived.
+4. A post leaves the queue only after Chrome reports its file complete. A write failure
+   or an interrupted file leaves it queued, a slow file is reconciled on the next tick.
+5. A rate-limit answer from X stops the trickle immediately (what it already fetched is
+   still written) and the rest stay queued; it is not retried within the tick. A post X
+   reports gone (deleted or protected: a non-rate-limit 4xx) is dropped from the queue
+   with no record. A 401/403 stops the run and drops nothing. A transient error stops it
+   and keeps the rest.
+6. Likes are not completed (spec scope is bookmarks); their `threadComplete` stays
+   `"unknown"`.
+
+A lone tweet that has no thread is still written once with `threadComplete: true`,
+because the fetch confirmed it. The cost is a few redundant records for the seeded
+backlog; the budget bounds them. `status().threads` shows `queued`, `done` and the last
+run (`attempted`, `completed`, `gone`, `remaining`, `status`).
+
+## 10. Owner checklist (live verification)
+
+None of the following has been run: it needs your logged-in Chrome on Windows and X's
+real responses. The VM has neither.
+
+1. Rebuild (`npm run build:chrome`), reload the unpacked extension in `chrome://extensions`,
+   and visit your Bookmarks page once (this re-captures the session and a TweetDetail
+   request; open any one post if `needs-capture` appears).
+2. In the service worker DevTools: `await xclipperIncremental.runNow()`, then
+   `await xclipperIncremental.status()`. Expect likes/bookmarks `done`,
+   `threads.last.status` `done` and `threads.queued` falling by up to 10 per tick.
+3. In `/mnt/x_event_log` after the sync: new `bookmarks-*.json` files whose records have
+   `captureEngine: "auto-full-detail"` and `threadComplete: true`; for a known bookmarked
+   thread, the record's `document.body.tweets` has all of its posts. Count them:
+   `jq -r '.records[]|select(.threadComplete==true)|.tweetId' bookmarks-*.json | sort -u | wc -l`.
+4. Event time: `jq -r '.records[]|[.postedAt,.sourceEventAt,.observedAt]|@tsv'` on a fresh
+   likes file. Confirm `sourceEventAt` is non-null, between `postedAt` and `observedAt`,
+   and matches roughly when you liked a post you remember. If all are null, see section 8.
+5. Backfill: `await xclipperIncremental.backfill()`; leave Chrome open. Afterwards
+   `status().backfill` shows `done: true` for bookmarks and likes and `status().gap` is
+   false. Expect files with `captureEngine: "auto-fast-backfill"`: bookmark records
+   about equal to your bookmark count (the Bookmarks page), likes about 1000. If it
+   reports `rate-limited`, wait several minutes and call `backfill()` again.
+6. No duplicates: `jq -r '.records[]|select(.captureEngine!="auto-full-detail")|.tweetId'`
+   over all `bookmarks-*.json` should have no repeated id (the same for likes).
+7. Manual Resume is untouched: run a popup Auto Fast Resume once and confirm it still
+   continues from its own cursor.
+
+## 11. Remaining uncertainties
+
+- **Likes and bookmarks timestamps.** `sourceEventAt` is derived from the entry
+  `sortIndex` when it decodes plausibly; that inference is unverified against live X
+  (section 8).
 - **Session after restart.** Session storage is cleared by Chrome on browser close, so
   one x.com visit is needed before the first tick. A persisted-auth variant would store
   the bearer and CSRF values on disk, which I did not add.

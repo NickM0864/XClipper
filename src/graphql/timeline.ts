@@ -23,6 +23,9 @@ interface RawTimeline {
 }
 interface RawEntry {
   entryId?: string;
+  // X orders feed entries by this. For the Likes and Bookmarks feeds it is a
+  // numeric string; see eventTimeFromSortIndex for what we do (and do not) claim.
+  sortIndex?: string;
   content?: {
     entryType?: string;
     cursorType?: string;
@@ -60,6 +63,15 @@ function searchTimeline(o: unknown, depth = 0): RawTimeline | null {
   return null;
 }
 
+// Entry sortIndex per raw tweet result, kept out of band so the many callers that
+// pass the tweet object around need no new parameter. Object identity is the key.
+const sortIndexes = new WeakMap<object, string>();
+
+// The sortIndex of the feed entry that carried this raw tweet result, if any.
+export function sortIndexOf(raw: unknown): string | undefined {
+  return raw !== null && typeof raw === 'object' ? sortIndexes.get(raw) : undefined;
+}
+
 export function parseTimelinePage(raw: unknown): TimelinePage {
   const timeline = findTimeline(raw);
   const entries: RawEntry[] = (timeline?.instructions ?? [])
@@ -76,13 +88,20 @@ export function parseTimelinePage(raw: unknown): TimelinePage {
     }
     // A plain tweet cell, or a module (self-thread) wrapping several tweets.
     const top = c?.itemContent?.tweet_results?.result;
+    const remember = (r: unknown): void => {
+      if (typeof e.sortIndex === 'string' && r !== null && typeof r === 'object') sortIndexes.set(r, e.sortIndex);
+    };
     if (top != null) {
+      remember(top);
       tweetResults.push(top);
       continue;
     }
     for (const it of c?.items ?? []) {
       const r = it.item?.itemContent?.tweet_results?.result;
-      if (r != null) tweetResults.push(r);
+      if (r != null) {
+        remember(r);
+        tweetResults.push(r);
+      }
     }
   }
   return { tweetResults, bottomCursor, done: tweetResults.length === 0 };
@@ -129,4 +148,32 @@ export async function* paginateTimeline(
     if (done || !bottomCursor) return;
     url = setVariablesParam(url, withCursor(getVariables(url), bottomCursor));
   }
+}
+
+// ─── Like / bookmark event time ─────────────────────────────────────
+//
+// The feed does not carry a "bookmarked at" or "liked at" field. Each entry does
+// carry `sortIndex`, which X assigns when the entry is placed in the user's feed,
+// and which is a Snowflake-style id (the same layout as a tweet id: milliseconds
+// since 2010-11-04T01:42:54.657Z in the high bits). If it is that, its embedded
+// time is the moment X inserted the entry, i.e. when the user bookmarked or liked
+// the post. This is an inference from the id layout, not a documented field, so
+// it is accepted only when it is plausible for this post: not before the post was
+// made, and not after we observed it. Anything else returns null, never a guess.
+const SNOWFLAKE_EPOCH_MS = 1288834974657n;
+const CLOCK_SLACK_MS = 5 * 60_000;
+
+export function eventTimeFromSortIndex(
+  sortIndex: string | undefined,
+  postedAt: string | undefined,
+  observedAt: string
+): string | null {
+  if (!sortIndex || !/^\d{15,20}$/.test(sortIndex)) return null;
+  const ms = Number((BigInt(sortIndex) >> 22n) + SNOWFLAKE_EPOCH_MS);
+  const posted = postedAt ? Date.parse(postedAt) : NaN;
+  const observed = Date.parse(observedAt);
+  if (!Number.isFinite(ms) || Number.isNaN(observed)) return null;
+  if (!Number.isNaN(posted) && ms < posted - CLOCK_SLACK_MS) return null;
+  if (ms > observed + CLOCK_SLACK_MS) return null;
+  return new Date(ms).toISOString();
 }
