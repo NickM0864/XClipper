@@ -25,6 +25,8 @@ const listeners = new Set<unknown>();
     removeAll: (cb?: () => void) => cb?.(),
     onClicked: { addListener: noop },
   },
+  // background.ts arms the incremental-collection alarm at import (incremental.ts).
+  alarms: { get: async () => undefined, create: noop, clear: async () => true, onAlarm: { addListener: noop } },
   tabs: { create: noop, query: noop, sendMessage: noop },
   i18n: { getMessage: (k: string) => k },
   downloads: { download: noop },
