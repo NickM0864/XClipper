@@ -12,6 +12,7 @@ import { isAllowedImageUrl, sanitizeFilePath } from './security';
 import { listen } from './router';
 import { manualBatchRoutes, initManualBatch } from './manual-batch';
 import { graphqlBatchRoutes, initGraphqlBatch } from './graphql-batch';
+import { initIncremental } from './incremental';
 import { normalizeStatusUrl } from './batch-state';
 import { buildSingleZipEntries, zipFilenameFor } from './single-zip';
 import { buildZip, zipDataUrl } from './zip';
@@ -109,6 +110,10 @@ initManualBatch();
 // when the user has granted the optional webRequest permission. The popup and
 // retained xclipperFastBatch() DevTools helper share this acquisition path.
 initGraphqlBatch();
+
+// Scheduled incremental likes/bookmarks collection (incremental.ts): a chrome.alarms
+// tick runs the Auto Fast walk per source. Off until enabled from DevTools.
+initIncremental();
 
 // One-time migration: project renamed tweet2md → XClipper in v2.0.0. Existing
 // users have preferences stored under the old `tweet2md_settings` key. Copy

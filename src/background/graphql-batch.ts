@@ -89,6 +89,10 @@ const setProgress = (p: Partial<GraphqlBatchProgress>): void => {
   progress = { ...progress, ...p };
 };
 
+// Read by incremental.ts, which needs the reason a run returned null, and
+// whether a run is already in flight.
+export const graphqlBatchProgress = (): Readonly<GraphqlBatchProgress> => progress;
+
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 const MAX_RETRIES = 2;
@@ -200,6 +204,29 @@ export interface GraphqlBatchResult {
   exported: number;
   skipped: number;
   folder: string;
+  // Incremental runs only: X rate-limited the run, or the feed walk saw no
+  // already-observed post within its page budget (see windowFull below).
+  rateLimited?: boolean;
+  windowFull?: boolean;
+  // The feed walk stopped on an error (auth, rate limit, network).
+  feedError?: unknown;
+}
+
+// Incremental collection (incremental.ts) — a scheduled run hands the posts it
+// completed to `deliver` in place of writing per-item files. Posts whose id is in
+// `seen` are skipped. `deliver` must throw when the posts did not land on disk,
+// so nothing is marked as observed.
+export interface ObservedPost {
+  doc: Document;
+  // Every id this post can be presented under (feed id and canonical id).
+  ids: string[];
+}
+export interface IncrementalCapture {
+  seen: ReadonlySet<string>;
+  // Feed pages an incremental run reads. Recent-sized on purpose: an hourly run
+  // walks the newest ~200 posts, not the whole history.
+  maxPages: number;
+  deliver: (posts: ObservedPost[]) => Promise<void>;
 }
 
 // Which captured GraphQL operations back each source, + a label for progress.
@@ -238,6 +265,9 @@ export interface GraphqlBatchOptions {
   // the top for posts within fromDate..toDate — dedups against history but does
   // NOT read or advance the resume cursor, so it never disturbs a Resume run.
   paginate?: FetchMode;
+  // Scheduled collection (incremental.ts). Replaces the global export ledger and
+  // the per-item file output with `seen` and `deliver`.
+  incremental?: IncrementalCapture;
 }
 
 // At most this many TweetDetail fetches in flight during expansion. Kept low on
@@ -374,12 +404,21 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
   const prefix = settings.downloadFolder.trim();
   const folder = (prefix ? `${prefix}/` : '') + batchFolderName(now);
 
-  const ledger = new Set(await loadExported());
+  // An incremental run dedups against its own per-source `seen` set, not the
+  // global export ledger, so a manual export never hides a scheduled one.
+  const incremental = opts.incremental;
+  const ledger = new Set(incremental ? incremental.seen : await loadExported());
   let ledgerArr = [...ledger];
   // Ids a previous rate-limited run left incomplete — retried by direct
   // TweetDetail fetch below (feed-independent, so Recent/Resume both finish them).
-  const prevIncomplete = new Set(await loadIncomplete());
+  // Incremental runs leave them to the next walk instead: they are not marked seen.
+  const prevIncomplete = new Set(incremental ? [] : await loadIncomplete());
   let skipped = 0;
+  // Incremental walk bookkeeping: pages read, and whether any already-observed
+  // post appeared (see windowFull in the result).
+  let pagesRead = 0;
+  let sawKnown = false;
+  let feedError: unknown;
 
   // Write bookkeeping, hoisted so writeOne can run both here (streamed, in the
   // collect loop) and in the final write phase. Reliable items land in the run
@@ -402,7 +441,8 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
   // only counts once its files are on disk (markDone), and saves are debounced
   // so an Auto Fast run doesn't rewrite a 5000-id array per post. Zip and Combined
   // put nothing on disk until the end, so they keep the end-of-run save only.
-  const saveProgress = (): Promise<void> => saveLedgers(ledgerArr, [...nextIncomplete]);
+  const saveProgress = (): Promise<void> =>
+    incremental ? Promise.resolve() : saveLedgers(ledgerArr, [...nextIncomplete]);
   const saveAsWeGo = output !== 'combined' && !zip;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleSave = (): void => {
@@ -477,7 +517,7 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
   // to separate-files output (the thousands-of-loose-files case this targets):
   // articles still need TweetDetail (expanded below), and the combined/both
   // digest is order-sensitive, so those keep the end-of-run write.
-  const superStream = !expandThreads && output === 'separate';
+  const superStream = !expandThreads && output === 'separate' && !incremental;
   const streamedWrites: Promise<void>[] = [];
 
   // Recent starts from the top. Resume continues from this source's saved
@@ -528,7 +568,7 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
   // Resume and Date range crawl deep (past everything already exported, or down
   // to an old tweet-date window) so they get a large page ceiling; Recent only
   // scans the top.
-  const maxPages = deepCrawl ? RESUME_MAX_PAGES : RECENT_MAX_PAGES;
+  const maxPages = incremental ? incremental.maxPages : deepCrawl ? RESUME_MAX_PAGES : RECENT_MAX_PAGES;
 
   // Two feeds, merged newest-activity first, so a small cap still includes a
   // recent repost instead of filling up on Posts alone (#110). Each feed keeps
@@ -548,8 +588,10 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
     } catch (err) {
       // Partial export is honest — we still write whatever we collected.
       log('fetch stopped early:', err);
+      feedError = err;
       page = { done: true, value: undefined };
     }
+    if (!page.done) pagesRead++;
     return { iter, page, index: 0, frontier };
   };
   const head = (feed: OpenFeed): unknown | undefined =>
@@ -567,8 +609,10 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
       feed.page = await feed.iter.next();
     } catch (err) {
       log('fetch stopped early:', err);
+      feedError = err;
       feed.page = { done: true, value: undefined };
     }
+    if (!feed.page.done) pagesRead++;
     feed.index = 0;
     log(`fetched ${selected.length}${skipped ? ` (skipped ${skipped} already-exported)` : ''}`);
     setProgress({ done: selected.length, skipped });
@@ -619,6 +663,7 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
     }
     if (ledger.has(feedId)) {
       skipped++;
+      sawKnown = true;
       return;
     }
     if (prevIncomplete.has(feedId)) return; // retried by id below — don't double-collect
@@ -750,6 +795,39 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
         `hit X's TweetDetail rate limit — stopped to protect your session. ${pending} item(s) were exported incomplete (a root tweet, an article stub, or an article whose embedded post is a link) and were NOT marked done; re-run Auto Full or Auto Fast later (a few minutes) and the dedup ledger will fetch just those.`
       );
     }
+  }
+
+  // 4a) Incremental (scheduled) run: hand the completed posts to `deliver` as one
+  //     file and skip the per-item writes below. A post whose file did not land
+  //     is never marked seen, so the next walk collects it again. `windowFull`
+  //     means the walk read its whole page budget and found no post it had
+  //     already observed, so older posts may sit beyond the window.
+  if (incremental) {
+    const observed: ObservedPost[] = selected
+      .filter((s) => s.ledger)
+      .map((s) => ({ doc: s.doc, ids: [...new Set([s.feedId, s.doc.metadata.tweetId])] }));
+    const windowFull = pagesRead >= incremental.maxPages && !sawKnown;
+    try {
+      if (observed.length > 0) await incremental.deliver(observed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log('could not save the incremental file — nothing marked observed:', err);
+      setProgress({ status: 'error', phase: '', error: `Could not write the export: ${msg}` });
+      return null;
+    }
+    const exported = observed.length;
+    setProgress({
+      status: 'done',
+      phase: 'Done',
+      exported,
+      skipped,
+      folder: undefined,
+      rateLimited,
+      total: exported,
+      done: exported,
+    });
+    log(`incremental ${source}: ${exported} new, ${skipped} already seen${windowFull ? ' (window full)' : ''}`);
+    return { exported, skipped, folder: '', rateLimited, windowFull, feedError };
   }
 
   // 4) Write the rest. Completed backlog items (retryItems) go first, then this
