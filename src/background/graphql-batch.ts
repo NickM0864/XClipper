@@ -30,6 +30,7 @@ import type { Routes } from './router';
 import type { EmbeddedTweets } from '../graphql/json-to-ast';
 import { jsonToAst, repliesToAnotherAuthor, repostOriginal } from '../graphql/json-to-ast';
 import {
+  flattenTweetDetail,
   tweetDetailEmbeddedTweetIds,
   tweetDetailFocalTweetNode,
   tweetDetailToDocument,
@@ -93,6 +94,17 @@ const setProgress = (p: Partial<GraphqlBatchProgress>): void => {
 // whether a run is already in flight.
 export const graphqlBatchProgress = (): Readonly<GraphqlBatchProgress> => progress;
 
+// Backfill holds the engine across its whole run, including the pauses between
+// segments, so a manual export cannot start in a gap. Cancel during a hold is
+// remembered for the holder, since no run is in flight to see it.
+let externalHold = false;
+let holdCancelled = false;
+export function holdBatchEngine(on: boolean): void {
+  externalHold = on;
+  holdCancelled = false;
+}
+export const holdWasCancelled = (): boolean => holdCancelled;
+
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 const MAX_RETRIES = 2;
@@ -144,36 +156,68 @@ async function fetchTweetDetailDoc(id: string, sourceUrl?: string): Promise<Twee
 }
 
 // Thread completion (incremental.ts): re-fetch TweetDetail for each id, one at a
-// time and paced, exactly as Auto Full does, and map it to a Document. Stops at the
-// first rate-limit signal and leaves the rest untouched. A post X reports gone
-// (deleted, protected) is returned in `gone`; any other failure leaves it queued.
+// time and paced, exactly as Auto Full does, and map it to a Document.
+//
+// Only positive evidence marks a post gone: X answered 200 and the conversation holds
+// a tombstone/unavailable result in place of the requested post. Every other failure
+// (a 4xx on a stale query id, a changed response shape, a mapping exception) says
+// nothing about the post, so it is reported in `failed` and the caller keeps the post
+// queued with a retry count. After MAX_CONSECUTIVE_FAILURES in a row the run stops, so
+// a dead template costs a few calls, not the whole batch.
+export const MAX_CONSECUTIVE_FAILURES = 3;
 export interface ThreadCompletionResult {
   completed: { id: string; doc: Document }[];
   gone: string[];
+  failed: { id: string; error: string }[];
   rateLimited: boolean;
   // No TweetDetail request has been observed yet, so nothing could be fetched.
   needsCapture: boolean;
   // X answered 401/403: the session is gone; nothing was marked gone.
   authExpired: boolean;
+  // The run stopped early on repeated failures; ids after it were not tried.
+  stoppedOnFailures: boolean;
 }
+
+// True only when the response positively says the requested post is gone.
+export function tweetDetailPostIsGone(json: unknown, id: string): boolean {
+  const results = flattenTweetDetail(json) as ({ __typename?: string; rest_id?: string; tweet?: { rest_id?: string } } | null)[];
+  const carriesPost = results.some((r) => (r?.rest_id ?? r?.tweet?.rest_id) === id);
+  if (carriesPost) return false;
+  return results.some((r) => r?.__typename === 'TweetTombstone' || r?.__typename === 'TweetUnavailable');
+}
+
 export async function completeThreads(ids: string[], pauseMs = 1500): Promise<ThreadCompletionResult> {
-  const out: ThreadCompletionResult = { completed: [], gone: [], rateLimited: false, needsCapture: false, authExpired: false };
+  const out: ThreadCompletionResult = {
+    completed: [],
+    gone: [],
+    failed: [],
+    rateLimited: false,
+    needsCapture: false,
+    authExpired: false,
+    stoppedOnFailures: false,
+  };
   if (ids.length > 0 && !templates.TweetDetail) return { ...out, needsCapture: true };
   const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo(), KEEPALIVE_MS);
+  let consecutive = 0;
   try {
     for (const id of ids) {
       try {
-        const full = await fetchTweetDetailDoc(id);
-        if (full === null) return { ...out, needsCapture: true };
-        if (full.incomplete) return { ...out, rateLimited: true };
-        out.completed.push({ id, doc: full.doc });
-      } catch (err) {
-        if (classify(err) === 'rate-limit') return { ...out, rateLimited: true };
-        if (/X GraphQL responded (401|403)\b/.test(err instanceof Error ? err.message : String(err))) {
-          return { ...out, authExpired: true };
+        const json = await fetchTweetDetailJson(id);
+        if (json === null) return { ...out, needsCapture: true };
+        if (tweetDetailPostIsGone(json, id)) {
+          out.gone.push(id);
+        } else {
+          const { embeds, rateLimited } = await fetchEmbeddedTweets(json, id);
+          if (rateLimited) return { ...out, rateLimited: true };
+          out.completed.push({ id, doc: tweetDetailToDocument(json, id, undefined, embeds) });
         }
-        if (classify(err) === 'permanent') out.gone.push(id);
-        else return out; // transient failure after retries: stop, keep the rest queued
+        consecutive = 0;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (classify(err) === 'rate-limit') return { ...out, rateLimited: true };
+        if (/X GraphQL responded (401|403)\b/.test(msg)) return { ...out, authExpired: true };
+        out.failed.push({ id, error: msg });
+        if (++consecutive >= MAX_CONSECUTIVE_FAILURES) return { ...out, stoppedOnFailures: true };
       }
       if (pauseMs > 0) await sleep(pauseMs);
     }
@@ -254,6 +298,8 @@ export interface GraphqlBatchResult {
   // read (null at the end of the feed), and whether the feed ran out.
   frontier?: string | null;
   feedEnded?: boolean;
+  // The user pressed Cancel: the walk stopped early, so this is not a feed end.
+  cancelled?: boolean;
 }
 
 // Incremental collection (incremental.ts) — a scheduled run hands the posts it
@@ -368,6 +414,10 @@ const KEEPALIVE_MS = 20_000;
 const PROGRESS_SAVE_MS = 2_000;
 
 export async function runGraphqlBatchExport(opts: GraphqlBatchOptions = {}): Promise<GraphqlBatchResult | null> {
+  if (externalHold && !opts.incremental) {
+    log('a backfill holds the engine — not starting');
+    return null;
+  }
   const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo(), KEEPALIVE_MS);
   try {
     return await exportGraphqlBatch(opts);
@@ -879,8 +929,11 @@ async function exportGraphqlBatch(opts: GraphqlBatchOptions = {}): Promise<Graph
       done: exported,
     });
     log(`incremental ${source}: ${exported} new, ${skipped} already seen${windowFull ? ' (window full)' : ''}`);
-    const feedEnded = !feedError && (postsFeed.frontier == null || pagesRead < incremental.maxPages);
-    return { exported, skipped, folder: '', rateLimited, windowFull, feedError, frontier: postsFeed.frontier, feedEnded };
+    const cancelled = cancelRequested;
+    // A true end is an empty cursor or a page short of the budget, with no error and
+    // no cancel: Cancel also exits the loop early and must never read as the end.
+    const feedEnded = !cancelled && !feedError && (postsFeed.frontier == null || pagesRead < incremental.maxPages);
+    return { exported, skipped, folder: '', rateLimited, windowFull, feedError, frontier: postsFeed.frontier, feedEnded, cancelled };
   }
 
   // 4) Write the rest. Completed backlog items (retryItems) go first, then this
@@ -988,7 +1041,7 @@ export function initGraphqlBatch(): void {
 }
 
 function startGraphqlBatch(m: GraphqlBatchStartRequest): GraphqlBatchStartResponse {
-  if (progress.status === 'running') {
+  if (progress.status === 'running' || externalHold) {
     return { success: false, error: 'An Auto Full/Auto Fast run is already in progress.' };
   }
   void runGraphqlBatchExport({
@@ -1024,6 +1077,7 @@ export const graphqlBatchRoutes: Routes = {
     trust: ['extension-page'],
     handle: () => {
       cancelRequested = true;
+      if (externalHold) holdCancelled = true;
       return {};
     },
   },

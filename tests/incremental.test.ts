@@ -149,7 +149,7 @@ describe('pure helpers', () => {
 describe('runIncrementalCollection', () => {
   it('writes one JSON file per source with source, ids, and the upstream document', async () => {
     serveFeed([feed(['1', '2'], null)]);
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
 
     const likes = runs.find((r) => r.source === 'likes');
     expect(likes?.status).toBe('done');
@@ -165,10 +165,10 @@ describe('runIncrementalCollection', () => {
 
   it('exports nothing on a second run with no new content', async () => {
     serveFeed([feed(['1', '2'], null)]);
-    await runIncrementalCollection();
+    await runIncrementalCollection({ pauseMs: 0 });
     vi.mocked(startFileDownload).mockClear();
 
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
     expect(runs.find((r) => r.source === 'likes')?.exported).toBe(0);
     expect(runs.find((r) => r.source === 'likes')?.alreadySeen).toBe(2);
     expect(startFileDownload).not.toHaveBeenCalled();
@@ -176,7 +176,7 @@ describe('runIncrementalCollection', () => {
 
   it('keeps a tweet liked and bookmarked as a separate observation for each source', async () => {
     serveFeed([feed(['7', '8'], null)]);
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
 
     expect(runs.map((r) => [r.source, r.exported])).toEqual([
       ['likes', 2],
@@ -191,28 +191,28 @@ describe('runIncrementalCollection', () => {
   it('does not touch the global export ledger that manual exports use', async () => {
     store[EXPORTED_LEDGER_KEY] = ['1', '2'];
     serveFeed([feed(['1', '2'], null)]);
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
     expect(runs.find((r) => r.source === 'likes')?.exported).toBe(2);
   });
 
   it('does not mark posts observed when Chrome interrupts the file, so the next tick retries them', async () => {
     serveFeed([feed(['1', '2'], null)]);
     searchState = () => 'interrupted';
-    const failed = await runIncrementalCollection();
+    const failed = await runIncrementalCollection({ pauseMs: 0 });
     expect(failed.find((r) => r.source === 'likes')?.status).toBe('write-failed');
 
     searchState = () => 'complete';
-    const retried = await runIncrementalCollection();
+    const retried = await runIncrementalCollection({ pauseMs: 0 });
     expect(retried.find((r) => r.source === 'likes')?.exported).toBe(2);
   });
 
   it('does not mark posts observed when the file cannot even start', async () => {
     serveFeed([feed(['1'], null)]);
     vi.mocked(startFileDownload).mockResolvedValueOnce({ error: 'disk full' });
-    const failed = await runIncrementalCollection();
+    const failed = await runIncrementalCollection({ pauseMs: 0 });
     expect(failed.find((r) => r.source === 'likes')?.status).toBe('write-failed');
 
-    const retried = await runIncrementalCollection();
+    const retried = await runIncrementalCollection({ pauseMs: 0 });
     expect(retried.find((r) => r.source === 'likes')?.exported).toBe(1);
   });
 
@@ -225,14 +225,14 @@ describe('runIncrementalCollection', () => {
     // Chrome finishes the file; the next tick reconciles it before walking.
     searchState = () => 'complete';
     vi.mocked(startFileDownload).mockClear();
-    const second = await runIncrementalCollection();
+    const second = await runIncrementalCollection({ pauseMs: 0 });
     expect(second.find((r) => r.source === 'likes')?.exported).toBe(0);
     expect(startFileDownload).not.toHaveBeenCalled();
   });
 
   it('stops the pass on expired authentication and does not start bookmarks', async () => {
     vi.mocked(authedFetchJson).mockRejectedValue(new Error('X GraphQL responded 401'));
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ source: 'likes', status: 'auth-expired' });
     expect(authedFetchJson).not.toHaveBeenCalledWith(BOOKMARKS_URL);
@@ -240,14 +240,14 @@ describe('runIncrementalCollection', () => {
 
   it('stops the pass on a rate limit and reports it', async () => {
     vi.mocked(authedFetchJson).mockRejectedValue(new Error('X GraphQL responded 429'));
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
     expect(runs).toHaveLength(1);
     expect(runs[0].status).toBe('rate-limited');
   });
 
   it('reports a missing permission without fetching anything', async () => {
     vi.mocked(hasAccess).mockResolvedValue(false);
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
     expect(runs.map((r) => r.status)).toEqual(['permission-missing', 'permission-missing']);
     expect(authedFetchJson).not.toHaveBeenCalled();
   });
@@ -260,9 +260,9 @@ describe('runIncrementalCollection', () => {
       if (++calls > 1) return Promise.resolve(feed([], null));
       return new Promise((resolve) => (release = () => resolve(feed([], null))));
     });
-    const first = runIncrementalCollection();
+    const first = runIncrementalCollection({ pauseMs: 0 });
     await vi.waitFor(() => expect(authedFetchJson).toHaveBeenCalled());
-    const second = await runIncrementalCollection();
+    const second = await runIncrementalCollection({ pauseMs: 0 });
     expect(second.every((r) => r.status === 'busy')).toBe(true);
     release();
     await first;
@@ -273,7 +273,7 @@ describe('runIncrementalCollection', () => {
     // Ten pages of fresh posts, with no already-observed post in the window.
     const pages = Array.from({ length: 10 }, (_, i) => feed([`n${i}a`, `n${i}b`], `c${i}`));
     serveFeed(pages);
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
     const likes = runs.find((r) => r.source === 'likes');
     expect(likes?.windowFull).toBe(true);
     expect(likes?.gap).toBe(true);
@@ -282,7 +282,7 @@ describe('runIncrementalCollection', () => {
   it('does not flag a gap on the first run, which only starts the record', async () => {
     const pages = Array.from({ length: 10 }, (_, i) => feed([`n${i}a`], `c${i}`));
     serveFeed(pages);
-    const runs = await runIncrementalCollection();
+    const runs = await runIncrementalCollection({ pauseMs: 0 });
     expect(runs.find((r) => r.source === 'likes')?.gap).toBe(false);
   });
 });
@@ -310,7 +310,7 @@ describe('schedule', () => {
 describe('no credentials in exports', () => {
   it('keeps auth headers and cookies out of the observation file', async () => {
     serveFeed([feed(['1'], null)]);
-    await runIncrementalCollection();
+    await runIncrementalCollection({ pauseMs: 0 });
     const text = JSON.stringify(writtenFiles().map((f) => f.body));
     expect(text).not.toMatch(/authorization|x-csrf-token|ct0|auth_token|Bearer /i);
   });

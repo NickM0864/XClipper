@@ -163,17 +163,38 @@ export async function* paginateTimeline(
 const SNOWFLAKE_EPOCH_MS = 1288834974657n;
 const CLOCK_SLACK_MS = 5 * 60_000;
 
+//
+// Two further guards against a wrong non-null value:
+//  - Post-time leakage: if the decoded time equals the tweet id's own Snowflake time
+//    (within SAME_AS_POST_TOLERANCE_MS), the sortIndex is just the post's id, not an
+//    event, so the result is null.
+//  - A recency window for hourly ticks: a tick reads the newest posts, so the event
+//    must lie within `maxAgeMs` before the observation. Backfill passes no limit,
+//    since its whole point is old events.
+export const SAME_AS_POST_TOLERANCE_MS = 2000;
+export const TICK_EVENT_MAX_AGE_MS = 30 * 24 * 3600_000;
+
+export function snowflakeMs(id: string): number | null {
+  if (!/^\d{15,20}$/.test(id)) return null;
+  const ms = Number((BigInt(id) >> 22n) + SNOWFLAKE_EPOCH_MS);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 export function eventTimeFromSortIndex(
   sortIndex: string | undefined,
   postedAt: string | undefined,
-  observedAt: string
+  observedAt: string,
+  opts: { tweetId?: string; maxAgeMs?: number } = {}
 ): string | null {
-  if (!sortIndex || !/^\d{15,20}$/.test(sortIndex)) return null;
-  const ms = Number((BigInt(sortIndex) >> 22n) + SNOWFLAKE_EPOCH_MS);
+  if (!sortIndex) return null;
+  const ms = snowflakeMs(sortIndex);
   const posted = postedAt ? Date.parse(postedAt) : NaN;
   const observed = Date.parse(observedAt);
-  if (!Number.isFinite(ms) || Number.isNaN(observed)) return null;
+  if (ms === null || Number.isNaN(observed)) return null;
   if (!Number.isNaN(posted) && ms < posted - CLOCK_SLACK_MS) return null;
   if (ms > observed + CLOCK_SLACK_MS) return null;
+  if (opts.maxAgeMs !== undefined && ms < observed - opts.maxAgeMs) return null;
+  const own = opts.tweetId ? snowflakeMs(opts.tweetId) : null;
+  if (own !== null && Math.abs(ms - own) <= SAME_AS_POST_TOLERANCE_MS) return null;
   return new Date(ms).toISOString();
 }

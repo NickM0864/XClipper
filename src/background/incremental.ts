@@ -13,8 +13,15 @@
 // Chrome's own alarm wakes the MV3 service worker, so this works while Chrome is
 // running and the machine is awake. Nothing here talks to a server other than X.
 
-import { completeThreads, graphqlBatchProgress, runGraphqlBatchExport, type ObservedPost } from './graphql-batch';
-import { eventTimeFromSortIndex } from '../graphql/timeline';
+import {
+  completeThreads,
+  graphqlBatchProgress,
+  holdBatchEngine,
+  holdWasCancelled,
+  runGraphqlBatchExport,
+  type ObservedPost,
+} from './graphql-batch';
+import { eventTimeFromSortIndex, TICK_EVENT_MAX_AGE_MS } from '../graphql/timeline';
 import { startFileDownload } from './batch-sink';
 import { hasAccess } from './x-session';
 import { sanitizeFilePath } from './security';
@@ -57,6 +64,7 @@ export const BACKFILL_SEGMENT_PAGES = 10;
 export const BACKFILL_BOOKMARK_MAX_PAGES = 500;
 export const BACKFILL_LIKES_MAX_PAGES = 50;
 const DONE_CAP = 5000;
+export const MAX_THREAD_ATTEMPTS = 5;
 const BACKFILL_SEGMENT_PAUSE_MS = 3000;
 
 export const CAPTURE_ENGINE_FAST = 'auto-fast';
@@ -78,6 +86,7 @@ export type RunStatus =
   | 'permission-missing'
   | 'write-failed'
   | 'error'
+  | 'cancelled'
   | 'busy';
 
 export interface SourceRun {
@@ -120,6 +129,11 @@ interface ThreadQueueEntry {
   id: string;
   firstObservedAt: string | null;
   sourceEventAt: string | null;
+  // Failed fetches that said nothing about the post. At MAX_THREAD_ATTEMPTS the entry
+  // is parked: kept, skipped, and shown in status(), never deleted.
+  attempts?: number;
+  parked?: boolean;
+  lastError?: string;
 }
 interface ThreadQueue {
   entries: ThreadQueueEntry[];
@@ -134,6 +148,8 @@ export interface ThreadRun {
   attempted: number;
   completed: number;
   gone: number;
+  failed?: number;
+  parked?: number;
   remaining: number;
   file?: string;
   error?: string;
@@ -182,6 +198,15 @@ export function deriveThreadComplete(doc: Document): ThreadComplete {
   return doc.metadata.type === 'tweet' ? 'unknown' : true;
 }
 
+// Event time for a post just observed. A tick reads the newest posts, so its event
+// must be recent; backfill reaches old events and has no lower bound.
+export function deriveEventAt(p: ObservedPost, observedAt: string, engine: string): string | null {
+  return eventTimeFromSortIndex(p.sortIndex, p.doc.metadata.date, observedAt, {
+    tweetId: p.doc.metadata.tweetId,
+    ...(engine === CAPTURE_ENGINE_BACKFILL ? {} : { maxAgeMs: TICK_EVENT_MAX_AGE_MS }),
+  });
+}
+
 // One file per tick and source. Each record keeps the upstream Document as-is (the
 // AST the existing renderers consume), plus the fields a consumer needs to tell
 // sources and times apart. Schema stays 1: every field below was added, none changed.
@@ -208,7 +233,7 @@ export function buildObservationFile(
       records: posts.map((p) => {
         const postedAt = p.doc.metadata.date;
         const sourceEventAt =
-          p.sourceEventAt !== undefined ? p.sourceEventAt : eventTimeFromSortIndex(p.sortIndex, postedAt, observedAt);
+          p.sourceEventAt !== undefined ? p.sourceEventAt : deriveEventAt(p, observedAt, captureEngine);
         return {
           source,
           tweetId: p.doc.metadata.tweetId,
@@ -271,7 +296,25 @@ export function enqueueThreads(
 
 // The next n queued entries, oldest first, skipping ids a pending file already covers.
 export function nextThreadBatch(q: ThreadQueue, n: number, exclude: ReadonlySet<string> = new Set()): ThreadQueueEntry[] {
-  return q.entries.filter((e) => !exclude.has(e.id)).slice(0, Math.max(0, n));
+  return q.entries.filter((e) => !e.parked && !exclude.has(e.id)).slice(0, Math.max(0, n));
+}
+
+// Counts a failed fetch against each id; at the cap the entry is parked, not removed.
+export function failThreads(q: ThreadQueue, failed: { id: string; error: string }[]): ThreadQueue {
+  const byId = new Map(failed.map((f) => [f.id, f.error]));
+  return {
+    ...q,
+    entries: q.entries.map((e) => {
+      const error = byId.get(e.id);
+      if (error === undefined) return e;
+      const attempts = (e.attempts ?? 0) + 1;
+      return { ...e, attempts, lastError: error, parked: attempts >= MAX_THREAD_ATTEMPTS };
+    }),
+  };
+}
+
+export function unparkThreads(q: ThreadQueue): ThreadQueue {
+  return { ...q, entries: q.entries.map((e) => (e.parked ? { ...e, parked: false, attempts: 0 } : e)) };
 }
 
 // Settled ids leave the queue and are remembered (bounded, oldest evicted).
@@ -501,7 +544,7 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number,
             .map((p) => ({
               id: p.doc.metadata.tweetId,
               firstObservedAt: now,
-              sourceEventAt: eventTimeFromSortIndex(p.sortIndex, p.doc.metadata.date, now),
+              sourceEventAt: deriveEventAt(p, now, engine),
             }));
           await saveThreadQueue(enqueueThreads(await loadThreadQueue(), items));
         }
@@ -534,7 +577,10 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number,
 
     let status: RunStatus = 'done';
     let error: string | undefined;
-    if (result.feedError !== undefined) {
+    if (result.cancelled) {
+      status = 'cancelled';
+      error = 'Cancelled; progress was not advanced.';
+    } else if (result.feedError !== undefined) {
       status = classifyFeedError(result.feedError);
       error = result.feedError instanceof Error ? result.feedError.message : String(result.feedError);
     } else if (result.rateLimited) {
@@ -589,8 +635,12 @@ export async function runThreadTrickle(limit: number, settleTimeoutMs: number, p
       );
       await saveThreadQueue(q);
     }
-    if (limit <= 0 || q.entries.length === 0) return await record(run({ status: 'done', remaining: q.entries.length }));
-    if (!(await hasAccess())) return await record(run({ status: 'permission-missing', remaining: q.entries.length }));
+    const active = (x: ThreadQueue): number => x.entries.filter((e) => !e.parked).length;
+    const parkedCount = (x: ThreadQueue): number => x.entries.filter((e) => e.parked).length;
+    if (limit <= 0 || active(q) === 0) {
+      return await record(run({ status: 'done', remaining: active(q), parked: parkedCount(q) }));
+    }
+    if (!(await hasAccess())) return await record(run({ status: 'permission-missing', remaining: active(q), parked: parkedCount(q) }));
 
     const inFlight = new Set((await loadPending()).filter((p) => p.completesThreads).flatMap((p) => p.ids));
     const batch = nextThreadBatch(q, limit, inFlight);
@@ -629,9 +679,20 @@ export async function runThreadTrickle(limit: number, settleTimeoutMs: number, p
         settledIds = [...res.gone];
       }
     }
-    q = settleThreads(await loadThreadQueue(), settledIds);
+    q = failThreads(settleThreads(await loadThreadQueue(), settledIds), res.failed);
     await saveThreadQueue(q);
-    return await record(run({ ...base, status: error ? 'write-failed' : status, file, error, remaining: q.entries.length }));
+    // A failure that says nothing about the post is shown, never swallowed.
+    let finalStatus: RunStatus = error ? 'write-failed' : status;
+    if (!error && res.failed.length > 0 && finalStatus === 'done') {
+      finalStatus = 'error';
+      error =
+        `${res.failed.length} thread fetch(es) failed and stay queued (${res.failed[0].error})` +
+        (res.stoppedOnFailures ? '; stopped after repeated failures, the TweetDetail request may be stale' : '') +
+        (parkedCount(q) > 0 ? `; ${parkedCount(q)} parked after ${MAX_THREAD_ATTEMPTS} attempts` : '');
+    }
+    return await record(
+      run({ ...base, failed: res.failed.length, parked: parkedCount(q), status: finalStatus, file, error, remaining: active(q) })
+    );
   } catch (err) {
     return await record(run({ status: 'error', error: err instanceof Error ? err.message : String(err) }));
   }
@@ -713,6 +774,9 @@ export async function runBackfill(opts: BackfillOptions = {}): Promise<BackfillR
     return sources.map((source) => ({ source, status: 'busy' as const, exported: 0, pages: 0, done: false }));
   }
   const reports: BackfillReport[] = [];
+  // Held for the whole run, including the pauses between segments, so a manual
+  // export cannot start in a gap; Cancel during a pause is seen via holdWasCancelled.
+  holdBatchEngine(true);
   try {
     await reconcilePending();
     for (const source of sources) {
@@ -748,12 +812,17 @@ export async function runBackfill(opts: BackfillOptions = {}): Promise<BackfillR
         await chrome.storage.local.set({ [LOCK_KEY]: { startedAt: Date.now() } }); // still alive
         if (state.done) await acknowledgeGap(source);
         else if (pauseMs > 0) await new Promise((r) => setTimeout(r, pauseMs));
+        if (!state.done && holdWasCancelled()) {
+          stop = { ...run, status: 'cancelled', error: 'Cancelled; backfill progress kept, call backfill() to continue.' };
+          break;
+        }
       }
       reports.push({ source, status: stop?.status ?? 'done', exported: state.exported, pages: state.pages, done: state.done, error: stop?.error });
       // Auth or rate-limit failures are account-wide: leave the other source for later.
-      if (stop && (stop.status === 'auth-expired' || stop.status === 'rate-limited' || stop.status === 'permission-missing')) break;
+      if (stop && stop.status !== 'done') break; // errors are account-wide; a cancel stops everything
     }
   } finally {
+    holdBatchEngine(false);
     await chrome.storage.local.remove(LOCK_KEY);
   }
   return reports;
@@ -793,7 +862,7 @@ export async function incrementalStatus(): Promise<{
   last: Partial<Record<IncrementalSource, SourceRun>>;
   gap: Partial<Record<IncrementalSource, boolean>>;
   pendingWrites: number;
-  threads: { queued: number; done: number; last: ThreadRun | undefined };
+  threads: { queued: number; parked: number; done: number; last: ThreadRun | undefined };
   backfill: BackfillMap;
   seenCounts: Record<IncrementalSource, number>;
 }> {
@@ -805,7 +874,8 @@ export async function incrementalStatus(): Promise<{
     gap: await loadGap(),
     pendingWrites: (await loadPending()).length,
     threads: {
-      queued: (await loadThreadQueue()).entries.length,
+      queued: (await loadThreadQueue()).entries.filter((e) => !e.parked).length,
+      parked: (await loadThreadQueue()).entries.filter((e) => e.parked).length,
       done: (await loadThreadQueue()).done.length,
       last: await getKey<ThreadRun>(THREADS_LAST_KEY),
     },
@@ -838,5 +908,7 @@ export function initIncremental(): void {
     setThreadsPerTick: (n: number) => setIncrementalSettings({ threadsPerTick: n }),
     // One-time backfill; safe to call again to resume. See docs/INCREMENTAL.md.
     backfill: runBackfill,
+    // Re-arm bookmarks whose thread fetch failed too often and were parked.
+    unparkThreads: async () => saveThreadQueue(unparkThreads(await loadThreadQueue())),
   };
 }

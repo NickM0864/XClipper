@@ -154,6 +154,21 @@ describe('sourceEventAt from the feed sortIndex', () => {
     expect(eventTimeFromSortIndex(SORT, POSTED_ISO, '2026-12-01T00:00:00.000Z')).toBeNull();
   });
 
+  it('treats a sortIndex equal to the tweet id time as post-time leakage', () => {
+    const id = SORT; // pretend the tweet id itself is this snowflake
+    expect(eventTimeFromSortIndex(SORT, POSTED_ISO, OBSERVED, { tweetId: id })).toBeNull();
+    const near = (BigInt(SORT) + (1000n << 22n)).toString(); // 1 s later: still within tolerance
+    expect(eventTimeFromSortIndex(near, POSTED_ISO, OBSERVED, { tweetId: id })).toBeNull();
+    const far = (BigInt(SORT) + (60_000n << 22n)).toString();
+    expect(eventTimeFromSortIndex(far, POSTED_ISO, OBSERVED, { tweetId: id })).not.toBeNull();
+  });
+
+  it('applies a recency window for ticks but not for backfill', () => {
+    const old = '2026-12-01T12:00:00.000Z';
+    expect(eventTimeFromSortIndex(SORT, POSTED_ISO, '2027-02-01T00:00:00.000Z', { maxAgeMs: 30 * 86400_000 })).toBeNull();
+    expect(eventTimeFromSortIndex(SORT, POSTED_ISO, '2027-02-01T00:00:00.000Z')).toBe(old);
+  });
+
   it('writes sourceEventAt and firstObservedAt, and null when the feed has no sortIndex', async () => {
     const now = Date.now();
     const sort = ((BigInt(now - 60_000) - 1288834974657n) << 22n).toString();
@@ -275,15 +290,61 @@ describe('thread trickle', () => {
     expect(full.map((r) => r.tweetId)).toEqual(['1']);
   }, 20_000);
 
-  it('drops a post X reports gone, without writing a record for it', async () => {
-    serve({ '': feed(['1'], null) }, () => {
-      throw new Error('X GraphQL responded 404');
-    });
+  it('drops a post only on a tombstone in a 200 response, and writes no record for it', async () => {
+    serve({ '': feed(['1'], null) }, () => ({
+      data: {
+        threaded_conversation_with_injections_v2: {
+          instructions: [
+            {
+              type: 'TimelineAddEntries',
+              entries: [
+                { content: { entryType: 'TimelineTimelineItem', itemContent: { tweet_results: { result: { __typename: 'TweetTombstone' } } } } },
+              ],
+            },
+          ],
+        },
+      },
+    }));
     await inc.runIncrementalCollection(NO_PAUSE);
     const st = await inc.incrementalStatus();
     expect(st.threads.queued).toBe(0);
+    expect(st.threads.parked).toBe(0);
     expect(st.threads.last?.gone).toBe(1);
     expect(files('bookmarks-')).toHaveLength(1);
+  });
+
+  it('keeps a post queued when the fetch fails without proof it is gone (404, bad shape)', async () => {
+    serve({ '': feed(['1', '2'], null) }, (id) => {
+      if (id === '1') throw new Error('X GraphQL responded 404');
+      return { data: {} }; // shape changed: no conversation at all
+    });
+    await inc.runIncrementalCollection(NO_PAUSE);
+    const st = await inc.incrementalStatus();
+    expect(st.threads.queued).toBe(2);
+    expect(st.threads.last?.gone).toBe(0);
+    expect(st.threads.last?.failed).toBe(2);
+    expect(st.threads.last?.status).toBe('error');
+    expect(st.threads.last?.error).toMatch(/stay queued/);
+    expect(files('bookmarks-')).toHaveLength(1);
+  });
+
+  it('stops after repeated failures and parks, never deletes, a post at the attempt cap', async () => {
+    serve({ '': feed(['1', '2', '3', '4', '5'], null) }, () => {
+      throw new Error('X GraphQL responded 400');
+    });
+    await inc.runIncrementalCollection(NO_PAUSE);
+    expect(detailCalls).toEqual(['1', '2', '3']); // stopped after 3 in a row
+    for (let i = 1; i < inc.MAX_THREAD_ATTEMPTS; i++) await inc.runIncrementalCollection(NO_PAUSE);
+    const st = await inc.incrementalStatus();
+    expect(st.threads.parked).toBe(3);
+    expect(st.threads.queued).toBe(2);
+    expect(st.threads.last?.error).toMatch(/parked/);
+    // Parked items are skipped, and can be re-armed.
+    detailCalls.length = 0;
+    await inc.runIncrementalCollection(NO_PAUSE);
+    expect(detailCalls.every((c) => c === '4' || c === '5')).toBe(true);
+    const q = inc.unparkThreads((await import('../src/background/incremental')).emptyThreadQueue());
+    expect(q.entries).toEqual([]);
   });
 
   it('keeps everything queued when the thread file cannot be written', async () => {
@@ -383,6 +444,42 @@ describe('backfill', () => {
     vi.mocked(authedFetchJson).mockRejectedValue(new Error('X GraphQL responded 401'));
     await inc.runBackfill({ ...NO_PAUSE, sources: ['bookmarks'] });
     expect((await inc.incrementalStatus()).gap.bookmarks).toBe(true);
+  });
+
+  it('never marks done or clears the gap when the user cancels mid-backfill', async () => {
+    store['xclipper_incremental_gap'] = { bookmarks: true };
+    const { graphqlBatchRoutes } = await import('../src/background/graphql-batch');
+    serve(pages);
+    // Cancel as soon as the first feed page is being read.
+    const orig = vi.mocked(authedFetchJson).getMockImplementation()!;
+    vi.mocked(authedFetchJson).mockImplementation(async (url: string) => {
+      graphqlBatchRoutes.FAST_BATCH_CANCEL!.handle({} as never, {} as never);
+      return orig(url);
+    });
+    const r = await inc.runBackfill({ ...NO_PAUSE, segmentPages: 1, sources: ['bookmarks'] });
+    expect(r[0]).toMatchObject({ status: 'cancelled', done: false });
+    const st = await inc.incrementalStatus();
+    expect(st.backfill.bookmarks?.done ?? false).toBe(false);
+    expect(st.gap.bookmarks).toBe(true);
+    // A later call continues rather than reporting already-done.
+    serve(pages);
+    const again = await inc.runBackfill({ ...NO_PAUSE, segmentPages: 1, sources: ['bookmarks'] });
+    expect(again[0]).toMatchObject({ status: 'done', done: true });
+  });
+
+  it('holds the engine against a manual export for the whole backfill, pauses included', async () => {
+    const { graphqlBatchRoutes } = await import('../src/background/graphql-batch');
+    serve(pages);
+    let manual: unknown;
+    const run = inc.runBackfill({ segmentPages: 1, pauseMs: 50, sources: ['bookmarks'] });
+    await new Promise((r) => setTimeout(r, 70)); // inside an inter-segment pause or a segment
+    manual = graphqlBatchRoutes.FAST_BATCH_START!.handle({ source: 'bookmarks' } as never, {} as never);
+    await run;
+    expect(manual).toMatchObject({ success: false });
+    // Released afterwards: a later backfill is not blocked.
+    serve(pages);
+    const again = await inc.runBackfill({ ...NO_PAUSE, restart: true, sources: ['likes'] });
+    expect(again[0].status).toBe('done');
   });
 
   it('refuses to run while a tick holds the lock', async () => {

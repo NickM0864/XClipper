@@ -216,7 +216,13 @@ It is a Resume-mode walk (deep, paced at 250 ms a page) with these properties:
   (minutes after a rate limit); it repeats that segment, skipping what was written, and
   continues. A finished source reports `already-done`.
 - **Exclusive.** It takes the same lock as a tick, so a tick during a backfill returns
-  `busy`, and a backfill during a tick returns `busy`. Keep Chrome open; the service
+  `busy`, and a backfill during a tick returns `busy`. It also holds the Auto Full/Fast
+  engine for the whole run, including the pauses between segments, so a popup or DevTools
+  manual export is refused ("already in progress") until it ends.
+- **Cancel.** Cancel (popup or `FAST_BATCH_CANCEL`) stops the backfill with status
+  `cancelled`, even if pressed during a pause. It never marks a source done or clears
+  the gap flag; only a true feed end (empty cursor, or a page short of the budget with no
+  error and no cancel) or the likes window limit does. Call `backfill()` again to continue. Keep Chrome open; the service
   worker is kept alive while it runs. Progress: `(await xclipperIncremental.status()).backfill`.
 - **Gap flag.** The walk starts at the top, so nothing newer than its window is
   unobserved. When a source finishes (feed end, or the likes window), its gap flag is
@@ -258,7 +264,7 @@ When `graphql-batch.ts` conflicts, keep upstream's structure and re-apply the
 ### Automated (synthetic)
 
 - `npx tsc --noEmit`: clean.
-- `npx vitest run`: **622 passed, 9 skipped** (upstream 582 + 19 collector tests + 21 thread/backfill/event-time tests in `tests/incremental-threads.test.ts`). Two unhandled errors from `tests/message-routes.test.ts` stub storage also occur on the base commit. The 9 skipped
+- `npx vitest run`: **633 passed, 9 skipped** (upstream 582 + 19 collector tests + thread/backfill/event-time tests in `tests/incremental-threads.test.ts` and `tests/thread-complete-real-classify.test.ts`, the latter using the real `classify`). Two unhandled errors from `tests/message-routes.test.ts` stub storage also occur on the base commit. The 9 skipped
   were skipped upstream.
 - `npm run build:chrome`: builds.
 - Mutation checks, to confirm the tests catch the defects they name:
@@ -324,6 +330,10 @@ later than the observation time (plus 5 minutes). Otherwise `sourceEventAt` is `
   values. The plausibility window rejects values that are clearly not times, but it cannot
   prove a plausible value is the like time. Treat `sourceEventAt` as unverified until the
   owner check below passes.
+- Two extra guards: if the decoded time equals the tweet id's own Snowflake time (within
+  2 s) it is treated as post-time leakage and set to null; and for an hourly tick the
+  event must lie within 30 days before the observation (backfill has no lower bound, as
+  its events are old by design).
 - For a backfilled post it should be the real historical like or bookmark time (the point
   of the field); `observedAt` is meaningless there.
 - The first page of a tick is newest-first, so the value should fall between `postedAt`
@@ -351,10 +361,16 @@ only its first post. The trickle fixes that without a burst:
 4. A post leaves the queue only after Chrome reports its file complete. A write failure
    or an interrupted file leaves it queued, a slow file is reconciled on the next tick.
 5. A rate-limit answer from X stops the trickle immediately (what it already fetched is
-   still written) and the rest stay queued; it is not retried within the tick. A post X
-   reports gone (deleted or protected: a non-rate-limit 4xx) is dropped from the queue
-   with no record. A 401/403 stops the run and drops nothing. A transient error stops it
-   and keeps the rest.
+   still written) and the rest stay queued; it is not retried within the tick. A post is
+   dropped (no record) **only on positive evidence**: a 200 response whose conversation
+   holds a `TweetTombstone`/`TweetUnavailable` in place of the requested post. Every other
+   failure (400/404 from a stale query id, a changed response shape, a mapping exception)
+   says nothing about the post: it stays queued with an attempt count, the run stops after
+   3 failures in a row, and the tick's `threads.last` shows `status: "error"` with the
+   message. At 5 attempts an entry is **parked** (kept, skipped, counted in
+   `status().threads.parked`, with `lastError` in the queue); `xclipperIncremental.unparkThreads()`
+   re-arms them, for example after you revisit x.com so a fresh TweetDetail request is
+   captured. A 401/403 stops the run and drops nothing.
 6. Likes are not completed (spec scope is bookmarks); their `threadComplete` stays
    `"unknown"`.
 
