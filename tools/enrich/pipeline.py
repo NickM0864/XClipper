@@ -124,7 +124,9 @@ def get_paper(store, pid):
     return p
 
 
-def get_media(store, url, kind):
+def get_media(store, url, kind, download_video=False):
+    if kind == "video" and not download_video:
+        return {"url": url, "kind": kind, "status": "not_downloaded", "errors": []}
     c = store.cache_get("media", url, ("sha",))
     if c is not None and not c.get("errors"):
         return c
@@ -145,7 +147,7 @@ def build_payload(m: dict, link_res: dict, repos: dict, papers: dict, media_res:
         e = {k: r.get(k) for k in ("tco", "finalUrl", "kind", "httpStatus", "fetchedAt", "title", "textSha", "rawSha")}
         if not e["tco"]:
             e["tco"] = None
-        e["url"], e["via"] = l["url"], l["via"]
+        e["url"], e["via"] = l["url"], l["vias"]
         for k in ("status", "xStatusId", "repo", "arxivId", "doi", "contentType", "bytes", "resolved"):
             if r.get(k) is not None:
                 e[k] = r[k]
@@ -153,6 +155,7 @@ def build_payload(m: dict, link_res: dict, repos: dict, papers: dict, media_res:
         errors += r.get("errors", [])
         if r.get("repo"):
             rp = repos[r["repo"].lower()]
+            e["repoFullName"] = rp.get("fullName")
             out_repos[rp["fullName"].lower()] = rp
             errors += rp.get("errors", [])
         pid = f"arxiv:{r['arxivId']}" if r.get("arxivId") else (f"doi:{r['doi']}" if r.get("doi") else None)
@@ -162,7 +165,9 @@ def build_payload(m: dict, link_res: dict, repos: dict, papers: dict, media_res:
     for md in media:
         mr = media_res[md["url"]]
         e = {k: mr.get(k) for k in ("url", "kind", "sha", "bytes", "width", "height", "contentType", "fetchedAt")}
-        e["via"] = md["via"]
+        if mr.get("status"):
+            e["status"] = mr["status"]
+        e["via"] = md["vias"]
         out_media.append(e)
         errors += mr.get("errors", [])
 
@@ -177,7 +182,10 @@ def build_payload(m: dict, link_res: dict, repos: dict, papers: dict, media_res:
         quoted = [t["quotedTweet"] for t in body.get("tweets", []) if t.get("quotedTweet")]
     elif body.get("quotedTweet"):
         quoted = [body["quotedTweet"]]
-    content = {"ast": doc.get("body"), "threadComplete": True if btype == "thread" else "unknown",
+    tc = m.get("threadComplete")
+    if tc is None:
+        tc = True if btype == "thread" else "unknown"
+    content = {"ast": doc.get("body"), "threadComplete": tc,
                "quoted": quoted}
     if doc.get("context") is not None:
         content["context"] = doc["context"]
@@ -196,7 +204,7 @@ def build_payload(m: dict, link_res: dict, repos: dict, papers: dict, media_res:
         "papers": [pick(p, paper_keys) for p in out_papers.values()],
         "media": out_media,
         "nestedPosts": tweets,
-        "provenance": {"captureEngine": "xclipper-incremental", "captureVersion": f"schema {m['captureSchema']}",
+        "provenance": {"captureEngine": m.get("captureEngine") or "xclipper-incremental", "captureVersion": f"schema {m['captureSchema']}",
                        "enrichVersion": ENRICH_TOOL_VERSION, "errors": errors},
     }
 
@@ -225,7 +233,8 @@ def write_record(root: str, tid: str, payload: dict) -> str:
 
 
 # ---------------------------------------------------------------- run
-def run(input_dir: str, out_root: str, workers: int = 6, limit: int | None = None, log=print) -> dict:
+def run(input_dir: str, out_root: str, workers: int = 6, limit: int | None = None, log=print,
+        download_video: bool = False) -> dict:
     t0 = time.time()
     store = Store(out_root)
     merged = extract.merge_records(extract.load_captures(input_dir))
@@ -249,7 +258,7 @@ def run(input_dir: str, out_root: str, workers: int = 6, limit: int | None = Non
             repos = dict(zip(repo_names, gx.map(lambda n: get_repo(store, n), repo_names)))
         papers = dict(zip(pids, ex.map(lambda p: get_paper(store, p), pids)))
         mlist = sorted(media_urls)
-        media_res = dict(zip(mlist, ex.map(lambda u: get_media(store, u, media_urls[u]), mlist)))
+        media_res = dict(zip(mlist, ex.map(lambda u: get_media(store, u, media_urls[u], download_video), mlist)))
     statuses = {"created": 0, "new_version": 0, "unchanged": 0}
     payloads = {}
     for tid in ids:
@@ -276,7 +285,7 @@ def make_report(payloads: dict, statuses: dict, t0: float) -> dict:
         for l in p["links"]:
             if l.get("repo"):
                 gh[0] += 1
-                r = rp.get(l["repo"].lower()) or next((x for x in p["repos"]), {})
+                r = rp.get((l.get("repoFullName") or l["repo"]).lower(), {})
                 gh[1] += 1 if r.get("readmeSha") else 0
             if l.get("arxivId"):
                 ax[0] += 1
@@ -306,8 +315,9 @@ def main(argv=None):
     ap.add_argument("--output", default="~/data/x-enriched")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--download-video", action="store_true", help="also download video.twimg.com mp4 bytes (off by default)")
     a = ap.parse_args(argv)
-    rep = run(a.input, os.path.expanduser(a.output), a.workers, a.limit)
+    rep = run(a.input, os.path.expanduser(a.output), a.workers, a.limit, download_video=a.download_video)
     print(json.dumps({k: v for k, v in rep.items() if k != "failures"}, indent=1))
     print(f"{rep['failureCount']} failures; see report.json")
     return 0

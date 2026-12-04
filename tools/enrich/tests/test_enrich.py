@@ -49,6 +49,61 @@ class Extraction(unittest.TestCase):
         self.assertEqual([l["url"] for l in links], ["https://github.com/a/b"])
 
 
+class Ssrf(unittest.TestCase):
+    def test_cgnat_and_private_blocked(self):
+        for ip in ("100.106.216.55", "100.64.0.1", "10.0.0.1", "127.0.0.1", "169.254.1.1", "192.168.1.1", "::1"):
+            with mock.patch.object(net.socket, "getaddrinfo", return_value=[(0, 0, 0, "", (ip, 0))]):
+                with self.assertRaises(ValueError, msg=ip):
+                    net._check_public("h.example")
+        with mock.patch.object(net.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("93.184.216.34", 0))]):
+            net._check_public("h.example")
+
+
+class CaptureFields(unittest.TestCase):
+    def rec(self, observed, extra=None, text="x"):
+        r = {"source": "bookmarks", "tweetId": "9", "observedAt": observed, "postedAt": "2026-01-01T00:00:00.000Z",
+             "sourceEventAt": None, "_file": observed, "_schema": 1,
+             "document": {"version": 1, "metadata": {"type": "tweet", "sourceUrl": "https://x.com/a/status/9"},
+                          "body": {"type": "tweet", "tweetId": "9", "text": [{"type": "text", "value": text}]}}}
+        r.update(extra or {})
+        return r
+
+    def test_capture_thread_complete_wins_for_single_tweet(self):
+        old = self.rec("2026-12-01T00:00:00Z")
+        new = self.rec("2026-12-02T00:00:00Z", {"threadComplete": True, "captureEngine": "xclipper-threads"})
+        m = extract.merge_records([old, new])["9"]
+        p = pipeline.build_payload(m, {}, {}, {}, {}, [], [], [], m["document"])
+        self.assertIs(p["content"]["threadComplete"], True)
+        self.assertEqual(p["provenance"]["captureEngine"], "xclipper-threads")
+        # a later observation without the field must not erase it
+        later = self.rec("2026-12-03T00:00:00Z")
+        m = extract.merge_records([old, new, later])["9"]
+        self.assertIs(m["threadComplete"], True)
+
+    def test_fallbacks(self):
+        m = extract.merge_records([self.rec("2026-12-01T00:00:00Z")])["9"]
+        p = pipeline.build_payload(m, {}, {}, {}, {}, [], [], [], m["document"])
+        self.assertEqual(p["content"]["threadComplete"], "unknown")
+        self.assertEqual(p["provenance"]["captureEngine"], "xclipper-incremental")
+
+    def test_all_vias_kept(self):
+        doc = {"body": {"type": "tweet", "text": [{"type": "text", "value": "https://a.example/x"}],
+                        "linkCard": {"type": "linkCard", "url": "https://a.example/x"}}}
+        links, _, _ = extract.extract_refs(doc)
+        self.assertEqual(len(links), 1)
+        self.assertEqual(len(links[0]["vias"]), 2)
+
+
+class ReportMetric(unittest.TestCase):
+    def test_readme_counted_per_link(self):
+        p = {"links": [{"kind": "github", "repo": "a/b", "repoFullName": "a/b"},
+                       {"kind": "github", "repo": "c/d", "repoFullName": "c/d"}],
+             "repos": [{"fullName": "a/b", "readmeSha": "x"}, {"fullName": "c/d"}],
+             "papers": [], "media": [], "provenance": {"errors": []}}
+        rep = pipeline.make_report({"1": p}, {}, 0)
+        self.assertEqual(rep["githubRepoLinks"], {"total": 2, "withReadme": 1})
+
+
 class Merge(unittest.TestCase):
     def test_duplicate_tweet_ids_merge_sources(self):
         caps = captures()
@@ -134,6 +189,16 @@ class Idempotency(unittest.TestCase):
             self.assertEqual(files, sorted(os.listdir(os.path.join(out, "records"))))
             self.assertEqual(blobs, sorted(os.listdir(os.path.join(out, "blobs"))))
             self.assertEqual(before, self.read_all(out, files))
+
+    def test_video_not_downloaded_by_default(self):
+        with tempfile.TemporaryDirectory() as out:
+            self.run_once(out)
+            for f in os.listdir(os.path.join(out, "records")):
+                with open(os.path.join(out, "records", f)) as fh:
+                    for md in json.load(fh)["media"]:
+                        if md["kind"] == "video":
+                            self.assertIsNone(md["sha"])
+                            self.assertEqual(md["status"], "not_downloaded")
 
     def test_changed_input_appends_version(self):
         with tempfile.TemporaryDirectory() as out:

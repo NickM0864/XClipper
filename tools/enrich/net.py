@@ -34,7 +34,8 @@ def _host_sem(host: str) -> threading.Semaphore:
 def _check_public(host: str):
     for info in socket.getaddrinfo(host, None):
         ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        if (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved):
             raise ValueError(f"blocked_non_public_address:{ip}")
 
 

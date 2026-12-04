@@ -41,6 +41,14 @@ def load_captures(dirpath: str) -> list[dict]:
     return out
 
 
+def _capture_field(rec: dict, name: str):
+    """Field set by the capture engine: record top level, else document top level or metadata."""
+    for holder in (rec, rec.get("document") or {}, (rec.get("document") or {}).get("metadata") or {}):
+        if isinstance(holder, dict) and holder.get(name) is not None:
+            return holder[name]
+    return None
+
+
 def merge_records(captures: list[dict]) -> dict[str, dict]:
     """Merge duplicate tweetIds. Document comes from the most recent observation."""
     by_id: dict[str, list[dict]] = {}
@@ -50,11 +58,18 @@ def merge_records(captures: list[dict]) -> dict[str, dict]:
     for tid, recs in by_id.items():
         recs = sorted(recs, key=lambda r: (r.get("observedAt") or "", r["_file"]))
         latest = recs[-1]
+        # capture-provided fields: newest observation carrying them wins and also supplies the document
+        carriers = [r for r in recs if _capture_field(r, "threadComplete") is not None]
+        tc_rec = carriers[-1] if carriers else None
+        doc_rec = tc_rec or latest
+        eng = [r for r in recs if _capture_field(r, "captureEngine")]
         sources = sorted({SOURCE_NAMES.get(r["source"], r["source"]) for r in recs})
         evs = [r["sourceEventAt"] for r in recs if r.get("sourceEventAt")]
         merged[tid] = {
             "tweetId": tid,
-            "document": latest["document"],
+            "document": doc_rec["document"],
+            "threadComplete": _capture_field(tc_rec, "threadComplete") if tc_rec else None,
+            "captureEngine": _capture_field(eng[-1], "captureEngine") if eng else None,
             "postedAt": latest.get("postedAt"),
             "sources": sources,
             "firstObservedAt": min(r["observedAt"] for r in recs if r.get("observedAt")) if any(
@@ -112,11 +127,16 @@ def extract_refs(document: dict, own_tweet_id: str | None = None):
     _walk(document, [], links, media, tweets)
 
     def dedup(items, key):
-        seen, out = set(), []
+        out = []
+        index = {}
         for it in items:
-            if it[key] in seen:
+            if it[key] in index:
+                v = index[it[key]]["vias"]
+                if it["via"] not in v:
+                    v.append(it["via"])
                 continue
-            seen.add(it[key])
+            it = dict(it, vias=[it["via"]])
+            index[it[key]] = it
             out.append(it)
         return out
 
