@@ -1,0 +1,3 @@
+# Optional: PDF text extraction (arXiv and linked PDFs). Everything else is stdlib.
+# Without it PDFs are still stored as blobs and an error "pdf_text_unavailable" is recorded.
+pymupdf>=1.24
