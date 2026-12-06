@@ -184,7 +184,7 @@ def build_payload(m: dict, link_res: dict, repos: dict, papers: dict, media_res:
         quoted = [body["quotedTweet"]]
     tc = m.get("threadComplete")
     if tc is None:
-        tc = True if btype == "thread" else "unknown"
+        tc = "unknown"
     content = {"ast": doc.get("body"), "threadComplete": tc,
                "quoted": quoted}
     if doc.get("context") is not None:
@@ -268,12 +268,12 @@ def run(input_dir: str, out_root: str, workers: int = 6, limit: int | None = Non
                                 merged[tid]["document"])
         payloads[tid] = payload
         statuses[write_record(out_root, tid, payload)] += 1
-    report = make_report(payloads, statuses, t0)
+    report = make_report(payloads, statuses, t0, extract.load_receipts(input_dir))
     atomic_write(os.path.join(out_root, "report.json"), json.dumps(report, indent=1).encode())
     return report
 
 
-def make_report(payloads: dict, statuses: dict, t0: float) -> dict:
+def make_report(payloads: dict, statuses: dict, t0: float, receipts=None) -> dict:
     kinds, tco_total, tco_ok = {}, 0, 0
     gh = [0, 0]; ax = [0, 0]; img = [0, 0]; failures = []
     for tid, p in payloads.items():
@@ -298,6 +298,44 @@ def make_report(payloads: dict, statuses: dict, t0: float) -> dict:
                 img[1] += 1 if m.get("sha") else 0
         for e in p["provenance"]["errors"]:
             failures.append({"tweetId": tid, **e})
+    material_types = ("tco_link", "web", "github_repo", "paper", "x_link", "image", "video", "quoted_linked_x_post")
+    denoms = {s: {k: {"expected": 0, "fetched": 0, "deferred": 0, "failed": 0}
+                  for k in material_types} for s in ("bookmark", "like")}
+
+    def add(source, kind, fetched=False, deferred=False):
+        if kind not in material_types:
+            return
+        d = denoms[source][kind]
+        d["expected"] += 1
+        d["fetched" if fetched else "deferred" if deferred else "failed"] += 1
+
+    for p in payloads.values():
+        for source in p.get("interest", {}).get("sources", ("bookmark", "like")):
+            for l in p["links"]:
+                kind = l.get("kind")
+                cat = {"github": "github_repo", "arxiv": "paper", "pdf": "paper", "x": "x_link",
+                       "web": "web"}.get(kind)
+                content_fetched = bool(l.get("textSha") or l.get("rawSha"))
+                if cat:
+                    fetched = content_fetched
+                    if kind == "github":
+                        rp = next((r for r in p["repos"] if r.get("fullName", "").lower() ==
+                                   (l.get("repoFullName") or l.get("repo", "")).lower()), {})
+                        fetched = bool(rp.get("readmeSha"))
+                    elif kind in ("arxiv", "pdf"):
+                        pp = next((x for x in p["papers"] if x.get("textSha")), {})
+                        fetched = bool(pp.get("textSha"))
+                    content_fetched = fetched
+                    add(source, cat, fetched, l.get("status") == "deferred_x_session")
+                if l.get("tco"):
+                    add(source, "tco_link", content_fetched, l.get("status") == "deferred_x_session")
+            for m in p["media"]:
+                if m.get("kind") in ("image", "gif", "poster", "card_image"):
+                    add(source, "image", bool(m.get("sha")))
+                elif m.get("kind") == "video":
+                    add(source, "video", bool(m.get("sha")), m.get("status") == "not_downloaded")
+            for post in p.get("nestedPosts", []):
+                add(source, "quoted_linked_x_post", bool(post.get("tweetId")), False)
     return {
         "generatedAt": now_iso(), "enrichVersion": ENRICH_TOOL_VERSION, "elapsedSeconds": round(time.time() - t0),
         "records": len(payloads), "recordWrites": statuses, "linksByKind": kinds,
@@ -306,6 +344,7 @@ def make_report(payloads: dict, statuses: dict, t0: float) -> dict:
         "arxivLinks": {"total": ax[0], "withPaperText": ax[1]},
         "images": {"total": img[0], "stored": img[1]},
         "mediaTotal": sum(len(p["media"]) for p in payloads.values()),
+        "denominators": denoms, "receipts": receipts or {},
         "failureCount": len(failures), "failures": failures,
     }
 

@@ -70,11 +70,11 @@ class CaptureFields(unittest.TestCase):
 
     def test_capture_thread_complete_wins_for_single_tweet(self):
         old = self.rec("2026-12-01T00:00:00Z")
-        new = self.rec("2026-12-02T00:00:00Z", {"threadComplete": True, "captureEngine": "xclipper-threads"})
+        new = self.rec("2026-12-02T00:00:00Z", {"threadComplete": True, "captureEngine": "auto-full-detail"})
         m = extract.merge_records([old, new])["9"]
         p = pipeline.build_payload(m, {}, {}, {}, {}, [], [], [], m["document"])
         self.assertIs(p["content"]["threadComplete"], True)
-        self.assertEqual(p["provenance"]["captureEngine"], "xclipper-threads")
+        self.assertEqual(p["provenance"]["captureEngine"], "auto-full-detail")
         # a later observation without the field must not erase it
         later = self.rec("2026-12-03T00:00:00Z")
         m = extract.merge_records([old, new, later])["9"]
@@ -85,6 +85,18 @@ class CaptureFields(unittest.TestCase):
         p = pipeline.build_payload(m, {}, {}, {}, {}, [], [], [], m["document"])
         self.assertEqual(p["content"]["threadComplete"], "unknown")
         self.assertEqual(p["provenance"]["captureEngine"], "xclipper-incremental")
+
+    def test_thread_body_shape_is_not_completeness_evidence(self):
+        r = self.rec("2026-12-01T00:00:00Z")
+        r["document"]["body"] = {"type": "thread", "tweets": [{"tweetId": "9"}]}
+        m = extract.merge_records([r])
+        p = pipeline.build_payload(m["9"], {}, {}, {}, {}, [], [], [], m["9"]["document"])
+        self.assertEqual(p["content"]["threadComplete"], "unknown")
+
+    def test_thread_complete_requires_auto_full_detail_receipt(self):
+        r = self.rec("2026-12-01T00:00:00Z", {"threadComplete": True, "captureEngine": "other"})
+        m = extract.merge_records([r])
+        self.assertIsNone(m["9"]["threadComplete"])
 
     def test_all_vias_kept(self):
         doc = {"body": {"type": "tweet", "text": [{"type": "text", "value": "https://a.example/x"}],
@@ -102,6 +114,28 @@ class ReportMetric(unittest.TestCase):
              "papers": [], "media": [], "provenance": {"errors": []}}
         rep = pipeline.make_report({"1": p}, {}, 0)
         self.assertEqual(rep["githubRepoLinks"], {"total": 2, "withReadme": 1})
+
+    def test_denominators_count_deferred_and_usable_only(self):
+        p = {"interest": {"sources": ["bookmark", "like"]},
+             "links": [{"kind": "x", "status": "deferred_x_session"},
+                       {"kind": "web", "textSha": None, "rawSha": "blob"},
+                       {"kind": "web", "textSha": None, "rawSha": None}],
+             "repos": [], "papers": [], "media": [{"kind": "video", "status": "not_downloaded"}],
+             "nestedPosts": [], "provenance": {"errors": []}}
+        d = pipeline.make_report({"1": p}, {}, 0)["denominators"]
+        self.assertEqual(d["bookmark"]["x_link"], {"expected": 1, "fetched": 0, "deferred": 1, "failed": 0})
+        self.assertEqual(d["like"]["web"], {"expected": 2, "fetched": 1, "deferred": 0, "failed": 1})
+        self.assertEqual(d["bookmark"]["video"]["deferred"], 1)
+
+    def test_receipts_latest_by_source_and_skip_receipt_records(self):
+        with tempfile.TemporaryDirectory() as td:
+            for name, source, stamp, status in (("a", "likes", "2026-01-01T00:00:00Z", "ok"),
+                                                ("b", "likes", "2026-01-02T00:00:00Z", "empty")):
+                with open(os.path.join(td, name + ".json"), "w") as f:
+                    json.dump({"kind": "receipt", "source": source, "status": status,
+                               "finishedAt": stamp, "exported": 0, "records": [{"tweetId": "bad"}]}, f)
+            self.assertEqual(extract.load_captures(td), [])
+            self.assertEqual(extract.load_receipts(td)["like"]["status"], "empty")
 
 
 class EventTime(unittest.TestCase):

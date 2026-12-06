@@ -72,7 +72,7 @@ def load_captures(dirpath: str) -> list[dict]:
             continue
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        if not isinstance(data, dict) or data.get("generator") != "xclipper-incremental":
+        if not isinstance(data, dict) or data.get("kind") == "receipt" or data.get("generator") != "xclipper-incremental":
             continue
         artifact = batch_artifact(r.get("sourceEventAt") for r in data.get("records", []))
         for rec in data.get("records", []):
@@ -82,6 +82,27 @@ def load_captures(dirpath: str) -> list[dict]:
             rec["_schema"] = data.get("schema")
             out.append(rec)
     return out
+
+
+def load_receipts(dirpath: str) -> dict:
+    """Latest poll receipt per source; receipt contents are treated as data only."""
+    latest = {"bookmark": None, "like": None}
+    for path in sorted(glob.glob(os.path.join(dirpath, "*.json"))):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("kind") != "receipt":
+            continue
+        source = SOURCE_NAMES.get(data.get("source"), data.get("source"))
+        if source not in ("bookmark", "like"):
+            continue
+        finished = data.get("finishedAt") or data.get("observedAt") or ""
+        if latest[source] is None or finished >= (latest[source].get("finishedAt") or ""):
+            latest[source] = {"status": data.get("status"), "finishedAt": data.get("finishedAt"),
+                              "exported": data.get("exported")}
+    return latest
 
 
 def _capture_field(rec: dict, name: str):
@@ -115,7 +136,8 @@ def merge_records(captures: list[dict]) -> dict[str, dict]:
         merged[tid] = {
             "tweetId": tid,
             "document": doc_rec["document"],
-            "threadComplete": _capture_field(tc_rec, "threadComplete") if tc_rec else None,
+            "threadComplete": (True if tc_rec and _capture_field(tc_rec, "threadComplete") is True and
+                               _capture_field(tc_rec, "captureEngine") == "auto-full-detail" else None),
             "captureEngine": _capture_field(eng[-1], "captureEngine") if eng else None,
             "postedAt": latest.get("postedAt"),
             "sources": sources,
