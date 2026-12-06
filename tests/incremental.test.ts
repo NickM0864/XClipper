@@ -67,7 +67,7 @@ function serveFeed(pages: unknown[]): void {
 
 // Decode the JSON observation file the run handed to chrome.downloads.
 function writtenFiles(): { filename: string; body: Record<string, unknown> }[] {
-  return vi.mocked(startFileDownload).mock.calls.map(([opts]) => {
+  return vi.mocked(startFileDownload).mock.calls.filter(([o]) => !(o as { filename: string }).filename.includes('/receipt-')).map(([opts]) => {
     const url = (opts as { url: string }).url;
     const json = decodeURIComponent(url.slice(url.indexOf(',') + 1));
     return { filename: (opts as { filename: string }).filename, body: JSON.parse(json) };
@@ -171,7 +171,7 @@ describe('runIncrementalCollection', () => {
     const runs = await runIncrementalCollection({ pauseMs: 0 });
     expect(runs.find((r) => r.source === 'likes')?.exported).toBe(0);
     expect(runs.find((r) => r.source === 'likes')?.alreadySeen).toBe(2);
-    expect(startFileDownload).not.toHaveBeenCalled();
+    expect(writtenFiles()).toHaveLength(0);
   });
 
   it('keeps a tweet liked and bookmarked as a separate observation for each source', async () => {
@@ -227,7 +227,7 @@ describe('runIncrementalCollection', () => {
     vi.mocked(startFileDownload).mockClear();
     const second = await runIncrementalCollection({ pauseMs: 0 });
     expect(second.find((r) => r.source === 'likes')?.exported).toBe(0);
-    expect(startFileDownload).not.toHaveBeenCalled();
+    expect(writtenFiles()).toHaveLength(0);
   });
 
   it('stops the pass on expired authentication and does not start bookmarks', async () => {

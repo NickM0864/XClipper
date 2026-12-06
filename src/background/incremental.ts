@@ -605,6 +605,95 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number,
   }
 }
 
+// ─── Poll receipts ──────────────────────────────────────────────────
+
+export type ReceiptStatus =
+  | 'done'
+  | 'rate-limited'
+  | 'auth'
+  | 'permission-missing'
+  | 'preconditions-missing'
+  | 'error'
+  | 'busy';
+
+export function receiptStatus(s: RunStatus): ReceiptStatus {
+  switch (s) {
+    case 'done':
+    case 'rate-limited':
+    case 'permission-missing':
+    case 'busy':
+      return s;
+    case 'auth-expired':
+      return 'auth';
+    case 'needs-capture':
+      return 'preconditions-missing';
+    default:
+      return 'error'; // write-failed, cancelled, error
+  }
+}
+
+function extensionVersion(): string {
+  try {
+    return chrome.runtime.getManifest().version;
+  } catch {
+    return 'unknown';
+  }
+}
+
+// One small immutable file per source per tick (or backfill segment), written even
+// when nothing was new, so a gap in receipts means the collector did not run. It is
+// written after the source's export file is acknowledged complete: a receipt implies
+// the batch it reports has landed. A file still being written (pendingWrite) defers
+// the receipt, since it could not yet make that promise. A failed write reports
+// exported 0, because nothing landed. Record-file schema is untouched; receipts have
+// no `records`, and their names start with `receipt-` rather than a source.
+export async function writeReceipt(
+  run: SourceRun,
+  mode: 'tick' | 'backfill',
+  settleTimeoutMs: number
+): Promise<string | undefined> {
+  if (run.pendingWrite) return undefined;
+  try {
+    const q = await loadThreadQueue();
+    const landed = run.status !== 'write-failed';
+    const at = new Date();
+    const file = `${OUTPUT_FOLDER}/receipt-${run.source}-${at.toISOString().replace(/[:.]/g, '-')}-${randomSuffix()}.json`;
+    const body = {
+      generator: 'xclipper-incremental',
+      kind: 'receipt',
+      schema: 1,
+      source: run.source,
+      mode,
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt,
+      writtenAt: at.toISOString(),
+      status: receiptStatus(run.status),
+      ...(run.error ? { error: run.error } : {}),
+      exported: landed ? run.exported : 0,
+      alreadySeen: run.alreadySeen,
+      exportFile: landed ? (run.file ?? null) : null,
+      cursorPresent: !!run.frontier,
+      pendingWrites: (await loadPending()).length,
+      threads: {
+        queued: q.entries.filter((e) => !e.parked).length,
+        done: q.done.length,
+        parked: q.entries.filter((e) => e.parked).length,
+      },
+      extensionVersion: extensionVersion(),
+    };
+    const started = await startFileDownload({
+      url: 'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(body, null, 2)),
+      filename: sanitizeFilePath(file),
+      saveAs: false,
+    });
+    if ('error' in started) return undefined;
+    await settleDownload(started.downloadId, settleTimeoutMs);
+    return file;
+  } catch {
+    return undefined; // a receipt must never fail the run it describes
+  }
+}
+
 // ─── Thread trickle ─────────────────────────────────────────────────
 
 // Re-fetches TweetDetail for up to `limit` queued bookmarks (Auto Full's detail
@@ -707,7 +796,9 @@ export async function runIncrementalCollection(opts: TickOptions = {}): Promise<
     return { source, startedAt: now, finishedAt: now, status: 'busy', exported: 0, alreadySeen: 0 };
   };
   if (graphqlBatchProgress().status === 'running' || !(await acquireLock())) {
-    return INCREMENTAL_SOURCES.map(busy);
+    const runs = INCREMENTAL_SOURCES.map(busy);
+    for (const r of runs) await writeReceipt(r, 'tick', settleTimeoutMs);
+    return runs;
   }
   const runs: SourceRun[] = [];
   try {
@@ -717,6 +808,7 @@ export async function runIncrementalCollection(opts: TickOptions = {}): Promise<
       const run = await collectSource(source, settleTimeoutMs);
       runs.push(run);
       await recordLast(run);
+      await writeReceipt(run, 'tick', settleTimeoutMs);
       if (run.status === 'auth-expired' || run.status === 'rate-limited') break;
     }
     // The trickle spends TweetDetail budget, so it runs only when the walks were not
@@ -795,6 +887,7 @@ export async function runBackfill(opts: BackfillOptions = {}): Promise<BackfillR
         const pages = Math.min(segmentPages, state.maxPages - state.pages);
         const run = await collectSource(source, settleTimeoutMs, { kind: 'backfill', startCursor: state.cursor, maxPages: pages });
         await recordLast(run);
+        await writeReceipt(run, 'backfill', settleTimeoutMs);
         if (run.status !== 'done') {
           stop = run;
           break;

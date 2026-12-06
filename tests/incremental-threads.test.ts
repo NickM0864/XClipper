@@ -90,7 +90,7 @@ function files(prefix: string): { filename: string; body: { records: Record<stri
       const url = (opts as { url: string }).url;
       return { filename: (opts as { filename: string }).filename, body: JSON.parse(decodeURIComponent(url.slice(url.indexOf(',') + 1))) };
     })
-    .filter((f) => f.filename.includes(prefix));
+    .filter((f) => f.filename.includes(prefix) && !f.filename.includes('/receipt-'));
 }
 
 let store: Record<string, unknown>;
@@ -349,8 +349,12 @@ describe('thread trickle', () => {
 
   it('keeps everything queued when the thread file cannot be written', async () => {
     serve({ '': feed(['1'], null) });
-    let n = 0; // likes file, bookmarks file, then the thread file fails
-    vi.mocked(startFileDownload).mockImplementation(async () => (++n < 3 ? { downloadId: 50 + n } : { error: 'disk full' }));
+    let bookmarkFiles = 0; // the first bookmarks file lands, the thread file fails
+    vi.mocked(startFileDownload).mockImplementation(async (o) => {
+      const f = (o as { filename: string }).filename;
+      if (f.includes('/bookmarks-') && ++bookmarkFiles > 1) return { error: 'disk full' };
+      return { downloadId: ++downloadId };
+    });
     await inc.runIncrementalCollection(NO_PAUSE);
     const st = await inc.incrementalStatus();
     expect(st.threads.queued).toBe(1);
@@ -487,6 +491,91 @@ describe('backfill', () => {
     serve(pages);
     const r = await inc.runBackfill({ ...NO_PAUSE, sources: ['bookmarks'] });
     expect(r[0].status).toBe('busy');
-    expect(startFileDownload).not.toHaveBeenCalled();
+    expect(files('')).toHaveLength(0);
+  });
+});
+
+describe('poll receipts', () => {
+  const receipts = (): Record<string, unknown>[] =>
+    vi
+      .mocked(startFileDownload)
+      .mock.calls.filter(([o]) => (o as { filename: string }).filename.includes('/receipt-'))
+      .map(([o]) => {
+        const url = (o as { url: string }).url;
+        return JSON.parse(decodeURIComponent(url.slice(url.indexOf(',') + 1)));
+      });
+
+  it('writes one receipt per source per tick, even with 0 new posts', async () => {
+    serve({ '': feed(['1'], null) });
+    await inc.runIncrementalCollection(NO_PAUSE);
+    vi.mocked(startFileDownload).mockClear();
+    await inc.runIncrementalCollection(NO_PAUSE);
+    const r = receipts();
+    expect(r.map((x) => x.source)).toEqual(['likes', 'bookmarks']);
+    expect(r[0]).toMatchObject({ kind: 'receipt', schema: 1, mode: 'tick', status: 'done', exported: 0, alreadySeen: 1, exportFile: null });
+    expect(r[0]).toHaveProperty('threads');
+    expect(r[0]).toHaveProperty('pendingWrites');
+    expect(r[0]).toHaveProperty('extensionVersion');
+    expect(r[0]).not.toHaveProperty('records');
+  });
+
+  it('is written only after the export file completed, and names it', async () => {
+    serve({ '': feed(['1', '2'], null) });
+    await inc.runIncrementalCollection(NO_PAUSE);
+    const calls = vi.mocked(startFileDownload).mock.calls.map(([o]) => (o as { filename: string }).filename);
+    const dataIdx = calls.findIndex((f) => f.includes('/likes-'));
+    const receiptIdx = calls.findIndex((f) => f.includes('/receipt-likes-'));
+    expect(dataIdx).toBeGreaterThanOrEqual(0);
+    expect(receiptIdx).toBeGreaterThan(dataIdx);
+    const likes = receipts().find((x) => x.source === 'likes')!;
+    expect(likes.exported).toBe(2);
+    expect(likes.exportFile).toBe(calls[dataIdx]);
+  });
+
+  it('maps statuses: auth, permission-missing, preconditions-missing, rate-limited', async () => {
+    const { hasAccess } = await import('../src/background/x-session');
+    vi.mocked(hasAccess).mockResolvedValueOnce(false);
+    await inc.runIncrementalCollection(NO_PAUSE);
+    expect(receipts()[0].status).toBe('permission-missing');
+
+    vi.mocked(startFileDownload).mockClear();
+    vi.mocked(authedFetchJson).mockRejectedValue(new Error('X GraphQL responded 401'));
+    await inc.runIncrementalCollection(NO_PAUSE);
+    expect(receipts()[0].status).toBe('auth');
+
+    vi.mocked(startFileDownload).mockClear();
+    delete templates.Likes;
+    await inc.runIncrementalCollection(NO_PAUSE);
+    expect(receipts()[0].status).toBe('preconditions-missing');
+
+    expect(inc.receiptStatus('auth-expired')).toBe('auth');
+    expect(inc.receiptStatus('write-failed')).toBe('error');
+  });
+
+  it('writes a busy receipt and a backfill-segment receipt, and defers while a file is still in progress', async () => {
+    store['xclipper_incremental_lock'] = { startedAt: Date.now() };
+    await inc.runIncrementalCollection(NO_PAUSE);
+    expect(receipts().map((x) => x.status)).toEqual(['busy', 'busy']);
+    delete store['xclipper_incremental_lock'];
+
+    vi.mocked(startFileDownload).mockClear();
+    serve({ '': feed(['1'], 'c1'), c1: feed(['2'], null) });
+    await inc.runBackfill({ ...NO_PAUSE, segmentPages: 1, sources: ['bookmarks'] });
+    const r = receipts();
+    expect(r).toHaveLength(2);
+    expect(r.every((x) => x.mode === 'backfill' && x.source === 'bookmarks')).toBe(true);
+    expect(r[0].cursorPresent).toBe(true);
+
+    expect(await inc.writeReceipt({ source: 'likes', startedAt: 'a', finishedAt: 'b', status: 'done', exported: 3, alreadySeen: 0, pendingWrite: true }, 'tick', 0)).toBeUndefined();
+  });
+
+  it('reports exported 0 when the batch did not land', async () => {
+    vi.mocked(startFileDownload).mockImplementation(async (o) => {
+      const f = (o as { filename: string }).filename;
+      return f.includes('/receipt-') ? { downloadId: ++downloadId } : { error: 'disk full' };
+    });
+    serve({ '': feed(['1'], null) });
+    await inc.runIncrementalCollection(NO_PAUSE);
+    expect(receipts()[0]).toMatchObject({ status: 'error', exported: 0, exportFile: null });
   });
 });

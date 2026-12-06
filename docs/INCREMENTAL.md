@@ -341,6 +341,40 @@ later than the observation time (plus 5 minutes). Otherwise `sourceEventAt` is `
   null on every record, X's `sortIndex` is not a Snowflake for that feed and `firstObservedAt`
   is the only proxy.
 
+## 8b. Poll receipts
+
+Every tick, and every backfill segment, writes one small immutable receipt per source,
+even when nothing was new, into the same folder: `receipt-<source>-<UTC time>-<random>.json`.
+The Windows sync script copies it like any other `*.json`. Record files and their schema
+are unchanged; a receipt has no `records` (consumers reading `records` should skip files
+named `receipt-*`).
+
+```json
+{
+  "generator": "xclipper-incremental", "kind": "receipt", "schema": 1,
+  "source": "likes", "mode": "tick",
+  "startedAt": "…", "finishedAt": "…", "writtenAt": "…",
+  "status": "done",
+  "exported": 0, "alreadySeen": 12, "exportFile": null,
+  "cursorPresent": true, "pendingWrites": 0,
+  "threads": { "queued": 4, "done": 30, "parked": 0 },
+  "extensionVersion": "2.8.11"
+}
+```
+
+- `status` is `done`, `rate-limited`, `auth`, `permission-missing`,
+  `preconditions-missing` (no session or request captured yet), `error` (including write
+  failures and cancels, with `error` text) or `busy` (another run held the lock).
+- **A receipt implies its batch landed.** It is written only after the source's export
+  file was acknowledged complete by Chrome. `exportFile` names it. If the write failed,
+  `exported` is 0 and `exportFile` null. If Chrome was still writing the file when the tick
+  ended (`pendingWrite`), no receipt is written for that tick; the next tick's receipt
+  covers it once the file is reconciled.
+- `cursorPresent` is whether the feed walk ended with a next-page cursor (older posts exist).
+- A gap in receipt times means the collector did not run (Chrome closed, machine asleep,
+  alarm disabled). A receipt with 0 exported means it ran and found nothing new.
+- Receipt writing never fails the run it describes.
+
 ## 9. Complete threads for bookmarks
 
 Auto Fast skips self-thread expansion, so a bookmarked thread's captured record may hold
