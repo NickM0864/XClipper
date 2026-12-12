@@ -15,7 +15,13 @@ const listeners = new Set<unknown>();
   },
   storage: {
     local: {
-      get: (_keys: unknown, cb: (r: Record<string, unknown>) => void) => cb({}),
+      get: (_keys: unknown, cb?: (r: Record<string, unknown>) => void) => {
+        if (cb) {
+          cb({});
+          return;
+        }
+        return Promise.resolve({});
+      },
       set: noop,
     },
     onChanged: { addListener: noop },

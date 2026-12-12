@@ -9,8 +9,10 @@ vi.mock('../src/background/x-session', () => ({
   templates: {},
   authedFetchJson: vi.fn(),
   classify: () => 'permanent',
+  clearAuthAndTemplate: vi.fn(async () => {}),
   GraphqlError: class extends Error {},
   hasAccess: vi.fn(async () => true),
+  recaptureSourceInBackground: vi.fn(async () => false),
   requestGraphqlAccess: async () => true,
   restoreSession: async () => {},
   startCapturing: () => {},
@@ -28,7 +30,9 @@ vi.mock('../src/background/batch-sink', async (importOriginal) => {
   return { ...actual, startFileDownload: vi.fn(), writeFiles: vi.fn(), writeJsonManifest: vi.fn(), writeCombined: vi.fn() };
 });
 
-const { authedFetchJson, hasAccess, templates } = await import('../src/background/x-session');
+const { authedFetchJson, clearAuthAndTemplate, hasAccess, recaptureSourceInBackground, templates } = await import(
+  '../src/background/x-session'
+);
 const { startFileDownload } = await import('../src/background/batch-sink');
 const { clampInterval, classifyFeedError, observationFileName, runIncrementalCollection, syncAlarm, setIncrementalSettings } =
   await import('../src/background/incremental');
@@ -107,6 +111,10 @@ beforeEach(() => {
   vi.mocked(startFileDownload).mockReset();
   vi.mocked(startFileDownload).mockImplementation(async () => ({ downloadId: ++downloadId }));
   vi.mocked(hasAccess).mockResolvedValue(true);
+  vi.mocked(recaptureSourceInBackground).mockReset();
+  vi.mocked(recaptureSourceInBackground).mockResolvedValue(false);
+  vi.mocked(clearAuthAndTemplate).mockReset();
+  vi.mocked(clearAuthAndTemplate).mockResolvedValue(undefined);
   templates.Likes = LIKES_URL;
   templates.Bookmarks = BOOKMARKS_URL;
   templates.TweetDetail = TWEETDETAIL_URL;
@@ -306,6 +314,52 @@ describe('schedule', () => {
     expect(g.chrome.alarms.create).toHaveBeenCalledWith('xclipper-incremental', { periodInMinutes: 60 });
   });
 });
+
+describe('restart resilience & bounded auto-recapture', () => {
+  it('self-heals when a template is missing by recapturing once in a background tab and retrying', async () => {
+    delete templates.Bookmarks;
+    serveFeed([feed(['b1'], null)]);
+    vi.mocked(recaptureSourceInBackground).mockImplementation(async (src) => {
+      if (src === 'bookmarks') {
+        templates.Bookmarks = BOOKMARKS_URL;
+        return true;
+      }
+      return false;
+    });
+
+    const runs = await runIncrementalCollection({ sources: ['bookmarks'], pauseMs: 0 });
+    expect(vi.mocked(recaptureSourceInBackground)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(recaptureSourceInBackground)).toHaveBeenCalledWith('bookmarks');
+    expect(runs[0].status).toBe('done');
+    expect(runs[0].exported).toBe(1);
+  });
+
+  it('self-heals on stale 401 auth by clearing auth/template, recapturing once, and retrying', async () => {
+    let calls = 0;
+    vi.mocked(authedFetchJson).mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('X GraphQL responded 401');
+      return feed(['l1'], null);
+    });
+    vi.mocked(recaptureSourceInBackground).mockResolvedValueOnce(true);
+
+    const runs = await runIncrementalCollection({ sources: ['likes'], pauseMs: 0 });
+    expect(vi.mocked(clearAuthAndTemplate)).toHaveBeenCalledWith('Likes');
+    expect(vi.mocked(recaptureSourceInBackground)).toHaveBeenCalledTimes(1);
+    expect(runs[0].status).toBe('done');
+    expect(runs[0].exported).toBe(1);
+  });
+
+  it('caps recapture at 1 attempt per source and reports honest auth-expired when user is logged out', async () => {
+    vi.mocked(authedFetchJson).mockRejectedValue(new Error('X GraphQL responded 401'));
+    vi.mocked(recaptureSourceInBackground).mockResolvedValue(false);
+
+    const runs = await runIncrementalCollection({ sources: ['bookmarks'], pauseMs: 0 });
+    expect(vi.mocked(recaptureSourceInBackground)).toHaveBeenCalledTimes(1);
+    expect(runs[0].status).toBe('auth-expired');
+  });
+});
+
 
 describe('no credentials in exports', () => {
   it('keeps auth headers and cookies out of the observation file', async () => {

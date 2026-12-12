@@ -23,7 +23,7 @@ import {
 } from './graphql-batch';
 import { eventTimeFromSortIndex, TICK_EVENT_MAX_AGE_MS } from '../graphql/timeline';
 import { startFileDownload } from './batch-sink';
-import { hasAccess } from './x-session';
+import { clearAuthAndTemplate, hasAccess, recaptureSourceInBackground } from './x-session';
 import { sanitizeFilePath } from './security';
 import type { Document } from '../ast/types';
 
@@ -554,16 +554,36 @@ async function collectSource(source: IncrementalSource, settleTimeoutMs: number,
       }
     };
 
-    const result = await runGraphqlBatchExport({
-      source,
-      expandThreads: false,
-      incremental: {
-        seen,
-        maxPages: backfill ? mode.maxPages : INCREMENTAL_MAX_PAGES,
-        deliver,
-        ...(backfill ? { deep: { startCursor: mode.startCursor } } : {}),
-      },
-    });
+    const runOnce = () =>
+      runGraphqlBatchExport({
+        source,
+        expandThreads: false,
+        incremental: {
+          seen,
+          maxPages: backfill ? mode.maxPages : INCREMENTAL_MAX_PAGES,
+          deliver,
+          ...(backfill ? { deep: { startCursor: mode.startCursor } } : {}),
+        },
+      });
+
+    let result = await runOnce();
+
+    // Bounded self-heal (max 1 attempt per source per tick): if templates or auth
+    // are missing/stale after a cold start or X queryId/ct0 rotation, quietly
+    // re-capture in one background tab and retry once.
+    const needsRecapture =
+      (!result && !writeError) ||
+      (result?.feedError !== undefined && classifyFeedError(result.feedError) === 'auth-expired');
+    if (needsRecapture) {
+      const op = source === 'bookmarks' ? 'Bookmarks' : 'Likes';
+      if (result?.feedError !== undefined) {
+        await clearAuthAndTemplate(op);
+      }
+      const recaptured = await recaptureSourceInBackground(source);
+      if (recaptured) {
+        result = await runOnce();
+      }
+    }
 
     if (!result) {
       return finish({
